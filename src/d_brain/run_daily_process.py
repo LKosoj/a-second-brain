@@ -171,7 +171,7 @@ def _render_list_preview(items: list[str]) -> list[str]:
     return preview
 
 
-def _build_scheduled_digest(
+def build_scheduled_digest(
     day: date,
     result: dict[str, Any],
     execute_payload: dict[str, Any],
@@ -223,12 +223,16 @@ def _build_scheduled_digest(
     processed_entries = int(daily_result.get("processed_entries") or 0)
 
     daily_error = str(result.get("daily_error") or "").strip()
-    lines = [heading, ""]
+    lines = [heading]
     if daily_error:
-        lines.extend(["**Ежедневная обработка: ошибка**", f"`{daily_error}`"])
+        lines.extend(["", "**Ежедневная обработка: ошибка**", f"`{daily_error}`"])
     disabled_notice = str(result.get("disabled_steps_notice") or "").strip()
     if disabled_notice:
+        if not daily_error:
+            lines.append("")
         lines.append(disabled_notice)
+    lines.extend(["", "**Todoist**"])
+    lines.append(f"Создано задач: **{len(tasks_created)}**")
     tasks_pending = _dict_list(execute_payload, "tasks_pending")
     retry_pending = _dict_list(result, "retry_tasks_pending")
     retry_created = _dict_list(result, "retry_tasks_created")
@@ -275,17 +279,25 @@ def _build_scheduled_digest(
         lines.extend(_render_list_preview([
             str(task.get("content") or "") for task in tasks_unconfirmed
         ]))
+    task_titles = [
+        str(item.get("content") or "").strip()
+        for item in tasks_created
+        if str(item.get("content") or "").strip()
+    ]
+    if task_titles:
+        lines.append("**Новые задачи**")
+        lines.extend(_render_list_preview(task_titles))
     if takeaways_error:
         lines.append(f"⚠️ выводы не сформированы: {takeaways_error}")
     for cycle in periodic_cycles:
         if isinstance(cycle, dict) and isinstance(cycle.get("result"), dict):
-            cycle_error = cycle["result"].get("error")
-            if cycle_error:
+            cycle_error = str(cycle["result"].get("error") or "").strip()
+            if "error" in cycle["result"]:
+                cycle_error = cycle_error or "unknown error"
                 label = cycle.get("label") or cycle.get("name")
                 lines.append(f"⚠️ {label}: ошибка (`{cycle_error}`)")
-    if len(lines) > 2:
-        lines.append("")
     if isinstance(previous, dict):
+        lines.append("")
         previous_error = result.get("previous_daily_error")
         if previous_error:
             lines.append(f"Вчера: ошибка `{previous_error}`")
@@ -313,8 +325,9 @@ def _build_scheduled_digest(
             titles = [title for title in titles if title]
             if titles:
                 lines.append(f"Вчера — {label}: {', '.join(titles)}")
-        lines.append("")
     counts = daily_result.get("entry_counts")
+    if not daily_error or counts or execute_payload:
+        lines.extend(["", "**Записи**"])
     if isinstance(counts, dict) and counts:
         lines.append(
             f"{day_label}: обработано {counts.get('processed', 0)}, "
@@ -332,12 +345,9 @@ def _build_scheduled_digest(
     else:
         if not counts:
             lines.append("Ежедневная обработка завершена.")
-        prefix = "Создано задач" if counts else (
-            f"Записей обработано: **{processed_entries}** | создано задач"
-        )
+            lines.append(f"Записей обработано: **{processed_entries}**")
         lines.append(
-            f"{prefix}: **{len(tasks_created)}** | "
-            f"мыслей: **{len(thoughts_saved)}** | CRM: **{len(crm_updated)}**"
+            f"Мыслей: **{len(thoughts_saved)}** | CRM: **{len(crm_updated)}**"
         )
 
     if (
@@ -352,6 +362,8 @@ def _build_scheduled_digest(
         and not thoughts_saved
         and not crm_updated
         and not periodic_cycles
+        and not result.get("previous_daily_error")
+        and not takeaways_error
         and not audit_tasks_created
         and not audit_task_candidates
     ):
@@ -367,11 +379,6 @@ def _build_scheduled_digest(
         lines.extend(["", "**Ключевые выводы**"])
         lines.extend(takeaway_lines)
 
-    task_titles = [
-        str(item.get("content") or "").strip()
-        for item in tasks_created
-        if str(item.get("content") or "").strip()
-    ]
     thought_titles = [
         str(item.get("title") or item.get("path") or "").strip()
         for item in thoughts_saved
@@ -383,9 +390,6 @@ def _build_scheduled_digest(
         if str(item.get("change") or item.get("path") or "").strip()
     ]
 
-    if task_titles:
-        lines.extend(["", "**Новые задачи**"])
-        lines.extend(_render_list_preview(task_titles))
     if thought_titles and not takeaway_lines:
         lines.extend(["", "**Новые мысли**"])
         lines.extend(_render_list_preview(thought_titles))
@@ -495,7 +499,7 @@ def _notify_scheduled_digest(
     takeaways_error: str | None = None,
 ) -> None:
     """Always notify the owner after one scheduled daily processing attempt."""
-    digest = _build_scheduled_digest(
+    digest = build_scheduled_digest(
         day,
         result,
         (result.get("daily") or {}).get("execute_data", {})

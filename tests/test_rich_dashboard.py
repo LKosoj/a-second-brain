@@ -92,11 +92,12 @@ def test_all_previous_actions_are_reachable_and_navigation_is_last():
     assert [b.callback_data for b in home.inline_keyboard[0]] == [
         "menu:do", "menu:find"
     ]
-    for keyboard in sections:
-        assert [b.callback_data for b in keyboard.inline_keyboard[-1]] == [
-            "menu:home",
-            "menu:close",
-        ]
+    for name, keyboard in zip(
+        ("summaries", "processing", "more"), sections, strict=True
+    ):
+        expected = (["menu:more", "menu:home", "menu:close"]
+                    if name == "processing" else ["menu:home", "menu:close"])
+        assert [b.callback_data for b in keyboard.inline_keyboard[-1]] == expected
 
 
 @pytest.mark.asyncio

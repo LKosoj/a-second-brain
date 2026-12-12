@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 from conftest import _markdown_section, _write_vault_manifest
 
-from d_brain.run_daily_process import _build_scheduled_digest
+from d_brain.run_daily_process import build_scheduled_digest
 from d_brain.services.processor import (
     JOB_HEALTH_DISABLE_THRESHOLD,
     SCHEDULED_MODE,
@@ -1816,7 +1816,7 @@ def test_daily_error_does_not_hide_disabled_step_notice(tmp_path: Path) -> None:
     assert "отключён после" in result["report"]
     # The Telegram digest must carry the notice too, not only the report.
     assert result["disabled_steps_notice"].startswith("⛔ Отключены:")
-    digest = _build_scheduled_digest(date(2026, 4, 4), result, {})
+    digest = build_scheduled_digest(date(2026, 4, 4), result, {})
     assert result["disabled_steps_notice"] in digest
 
 

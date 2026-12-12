@@ -473,8 +473,9 @@ async def test_reminder_text_handler_saves_and_replies_with_confirmation(
         await dp.feed_update(bot, Update(update_id=1, message=message))
 
     expected_reply = (
-        f"⏰ Напомню {expected.due_at:%d.%m.%Y} в {expected.due_at:%H:%M}: "
-        f"{expected.text}"
+        f"⏰ Напомню\nДата: {expected.due_at:%d.%m.%Y}\n"
+        f"Время: {expected.due_at:%H:%M}\n"
+        f"Текст: {expected.text}"
     )
     assert replies == [expected_reply]
 
@@ -658,3 +659,33 @@ def test_reminder_inside_berlin_spring_gap_does_not_fail(
 
     assert reminder is not None
     assert reminder.due_at > now
+
+
+def test_complex_reminder_times_are_not_silently_truncated() -> None:
+    now = datetime(2026, 12, 12, 23, 0)
+    tomorrow = datetime(2026, 12, 13, 10, 30)
+    for phrase, expected in (
+        ("завтра в 10 часов 30 минут", tomorrow),
+        ("завтра в 10-30", tomorrow),
+        ("завтра в 10 30", tomorrow),
+        ("через 1 день 2 часа", datetime(2026, 12, 14, 1, 0)),
+        ("в 9:30 15 декабря", datetime(2026, 12, 15, 9, 30)),
+        ("в 9 15 декабря", datetime(2026, 12, 15, 9)),
+        ("в 10-30 15 декабря 2027 г.", datetime(2027, 12, 15, 10, 30)),
+    ):
+        result = parse_reminder(f"напомни {phrase} позвонить", now)
+        assert result is not None, phrase
+        assert (result.due_at, result.text) == (expected, "позвонить"), phrase
+    for phrase in ("завтра в 10 60", "в 9:30 31 февраля", "в 9:30 15 декабря 20278"):
+        assert parse_reminder(f"напомни {phrase} позвонить", now) is None
+
+
+def test_spaced_minutes_do_not_consume_task_numbers() -> None:
+    now = datetime(2026, 12, 12, 8, 0)
+    result = parse_reminder("напомни завтра в 10 2 билета купить", now)
+    assert result is not None and result.text == "2 билета купить"
+    assert parse_reminder("напомни завтра в 10 30-го позвонить", now) is None
+    for phrase in ("завтра, в 10 30", "в 10 30"):
+        result = parse_reminder(f"напомни {phrase} позвонить", now)
+        assert result is not None and result.due_at.minute == 30
+        assert result.text == "позвонить"

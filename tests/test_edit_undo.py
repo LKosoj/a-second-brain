@@ -1012,3 +1012,45 @@ async def test_removed_caption_without_session_uses_photo_entry(
     await edit_handler.handle_edited(message)
     today = storage.read_daily(TODAY.date())
     assert ("Подпись удалена" in today) == bool(caption)
+
+
+def test_album_edit_targets_second_photo_not_first_ocr(storage: VaultStorage) -> None:
+    body = (
+        "### Фото 1\n![[a.jpg]]\n\n> Источник: `telegram:1:10`\n\n"
+        "OCR:\n```text\nСовпадение\n```\n\n"
+        "### Фото 2\n![[b.jpg]]\n\n> Источник: `telegram:1:11`\n\n"
+        "Совпадение\n\nAI-описание:\nСовпадение"
+    )
+    _save(storage, body, 10, 99, kind="[photo]")
+    assert (
+        storage.edit_daily_entry(
+            DAY, "telegram:1:11", "Новая", old_caption="Совпадение"
+        )
+        == "replaced"
+    )
+    content = storage.read_daily(DAY)
+    assert "```text\nСовпадение\n```" in content
+    assert "\nНовая\n\nAI-описание:\nСовпадение" in content
+    assert (
+        storage.edit_daily_entry(
+            DAY, "telegram:1:11", "Третья", old_caption="Совпадение"
+        )
+        == "missing"
+    )
+
+
+async def test_edit_shared_album_caption_preserves_other_photo(
+    storage: VaultStorage, vault: Path, replies: AsyncMock
+) -> None:
+    body = (
+        "Общая\n\n### Фото 1\n![[a.jpg]]\n\n> Источник: `telegram:1:10`\n\n"
+        "### Фото 2\n![[b.jpg]]\n\n> Источник: `telegram:1:11`\n\nOCR:\nОбщая"
+    )
+    storage.append_to_daily(body, datetime.combine(DAY, datetime.min.time()), "[photo]")
+    _log(vault, "photo", 11, caption="Общая")
+    await edit_handler.handle_edited(_edited(11, caption="Новая"))
+    assert body in storage.read_daily(DAY)
+    correction = storage.read_daily(TODAY.date())
+    assert "telegram:1:11:edit" in correction
+    assert "Подпись изменена: Новая" in correction
+    assert "Общая подпись" in _sent(replies)

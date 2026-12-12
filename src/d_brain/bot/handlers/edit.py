@@ -219,7 +219,7 @@ async def handle_edited(message: Message) -> None:
         else:
             original = (
                 to_owner(message.date)
-                if status in ("processed", "no_caption")
+                if status in ("processed", "no_caption", "shared_caption")
                 else None
             )
             await asyncio.to_thread(
@@ -237,6 +237,8 @@ async def handle_edited(message: Message) -> None:
                 "processed": "✓ Запись уже обработана, "
                 "исправление добавлено отдельной записью",
                 "no_caption": "✓ Подпись добавлена отдельной записью",
+                "shared_caption": "✓ Общая подпись альбома сохранена. "
+                "Правка фото добавлена отдельной записью",
             }.get(
                 status,
                 "✓ Исправление добавлено отдельной записью (исходной записи не нашёл)",

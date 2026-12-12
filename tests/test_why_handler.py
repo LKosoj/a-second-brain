@@ -272,7 +272,7 @@ async def test_process_why_request_ambiguous_stores_choices_and_shows_keyboard(
     text, kwargs = message.answers[0]
     assert "уточни" in text
     keyboard = kwargs["reply_markup"]
-    assert len(keyboard.inline_keyboard) == 2
+    assert len(keyboard.inline_keyboard) == 3
     token = state.data["why_choices_token"]
     assert keyboard.inline_keyboard[0][0].callback_data == f"why:choice:{token}:0"
     assert keyboard.inline_keyboard[1][0].callback_data == f"why:choice:{token}:1"
@@ -310,7 +310,7 @@ async def test_process_why_request_three_choices_are_all_offered_and_counted(
     assert "нашлось похожих страниц: 3" in text
     assert "две" not in text
     keyboard = kwargs["reply_markup"]
-    assert len(keyboard.inline_keyboard) == 3
+    assert len(keyboard.inline_keyboard) == 4
     token = state.data["why_choices_token"]
     assert keyboard.inline_keyboard[2][0].callback_data == f"why:choice:{token}:2"
 
@@ -612,3 +612,33 @@ async def test_cmd_why_without_args_after_timeout_starts_a_new_flow() -> None:
 
     assert state.cleared is False
     assert "Почему страница так говорит" in message.answers[0][0]
+
+
+async def test_ambiguous_why_cancel_token_is_current_and_old_token_is_rejected(
+    monkeypatch,
+):
+    from d_brain.bot.handlers.do import cancel_wait
+
+    _stub_settings(monkeypatch)
+    choices = (
+        WhyChoice(rel_path="compiled/a.md", title="A", domain="topics"),
+        WhyChoice(rel_path="compiled/b.md", title="B", domain="topics"),
+    )
+    monkeypatch.setattr(
+        why_handler, "build_why",
+        lambda vault_path, query: WhyOutcome(status="ambiguous", choices=choices),
+    )
+    message, state = FakeMessage(), FakeState()
+    await why_handler.process_why_request(message, "one", state)
+    old = message.answers[-1][1]["reply_markup"].inline_keyboard[-1][0].callback_data
+    await why_handler.process_why_request(message, "two", state)
+    button = message.answers[-1][1]["reply_markup"].inline_keyboard[-1][0]
+    assert button.text == "Отменить"
+    current = button.callback_data
+    assert current != old
+    stale = FakeCallbackQuery(old, message)
+    await cancel_wait(stale, state)
+    assert state.current_state == WhyCommandState.waiting_for_input.state
+    valid = FakeCallbackQuery(current, message)
+    await cancel_wait(valid, state)
+    assert state.current_state is None

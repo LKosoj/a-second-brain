@@ -106,6 +106,7 @@ def _rewrite_block(block: str, transcript: str) -> str:
     )
     out: list[str] = []
     drop_blank = False
+    replaced_note = False
     for line in block.splitlines(keepends=True):
         stripped = line.strip()
         marker = ENTRY_STATUS_RE.match(stripped)
@@ -119,8 +120,9 @@ def _rewrite_block(block: str, transcript: str) -> str:
             drop_blank = False
             continue
         drop_blank = False
-        if stripped == UNRECOGNIZED_NOTE:
+        if stripped == UNRECOGNIZED_NOTE and not replaced_note:
             out.append(body + line[len(line.rstrip("\r\n")) :])
+            replaced_note = True
         else:
             out.append(line)
     return "".join(out)

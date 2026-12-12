@@ -1101,13 +1101,15 @@ async def handle_menu_callback(
         await query.answer()
         return
 
-    await state.clear()
-
     message = cast(Message, query.message)
     settings = get_settings()
     session = get_dashboard_session(
         message.chat.id, vault_path=getattr(settings, "vault_path", None)
     )
+    if (data not in {"menu:today", "menu:noop"}
+            and not data.startswith("menu:daily:")
+            and not (data in {"menu:tasks", "menu:reporttasks"} and session.task_busy)):
+        await state.clear()
     ctx = _CallbackContext(
         query=query,
         bot=bot,

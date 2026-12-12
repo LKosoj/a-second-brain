@@ -6,7 +6,7 @@ import logging
 from aiogram import Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from d_brain.bot.formatters import format_empty_daily, format_process_report
 from d_brain.bot.progress import wait_for_task_with_progress
@@ -18,6 +18,7 @@ from d_brain.bot.replies import (
 )
 from d_brain.clock import owner_today
 from d_brain.config import get_settings
+from d_brain.run_daily_process import build_scheduled_digest
 from d_brain.services.processor import (
     INTERACTIVE_MODE,
     SCHEDULED_MODE,
@@ -48,12 +49,13 @@ async def _run_process_command(
 
     status_msg = await answer_text(message, initial_status)
     processor = _build_processor()
+    day = owner_today()
 
     async def process_with_progress() -> dict[str, object]:
         task = asyncio.create_task(
-            asyncio.to_thread(processor.run_scheduled_cycle, owner_today())
+            asyncio.to_thread(processor.run_scheduled_cycle, day)
             if mode == SCHEDULED_MODE
-            else asyncio.to_thread(processor.process_daily, owner_today(), mode=mode)
+            else asyncio.to_thread(processor.process_daily, day, mode=mode)
         )
 
         async def update_progress(elapsed_seconds: float) -> None:
@@ -78,11 +80,35 @@ async def _run_process_command(
         logger.exception("Processing task failed")
         report = {"error": "Processing task crashed unexpectedly"}
 
-    # Format and send report
-    formatted = (
-        format_empty_daily()
-        if report.get("empty_daily")
-        else format_process_report(report)
+    # Full processing includes maintenance and retry results even on empty days.
+    if mode == SCHEDULED_MODE and "error" not in report:
+        daily = report.get("daily") or {}
+        execute_data = daily.get("execute_data", {}) if isinstance(daily, dict) else {}
+        digest = build_scheduled_digest(day, report, execute_data)
+        details = format_process_report(report)
+        formatted = (
+            f"{digest}\n\n{details}"
+            if report.get("report") or report.get("artifact_paths")
+            else digest
+        )
+    else:
+        formatted = (
+            format_empty_daily()
+            if report.get("empty_daily") and "error" not in report
+            else format_process_report(report)
+        )
+    keyboard = (
+        InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="Проверить задачи", callback_data="menu:reporttasks"
+                    )
+                ]
+            ]
+        )
+        if mode == SCHEDULED_MODE and "error" not in report
+        else None
     )
     # Both sends below are nested so their *fallbacks* are covered too (code
     # review). The run is over by the time either one is reached -- for
@@ -103,9 +129,9 @@ async def _run_process_command(
 
     try:
         try:
-            await edit_rich_text(status_msg, formatted)
+            await edit_rich_text(status_msg, formatted, reply_markup=keyboard)
         except TelegramBadRequest:
-            await answer_rich_text(message, formatted)
+            await answer_rich_text(message, formatted, reply_markup=keyboard)
     except Exception:
         logger.exception("Failed to deliver rich process report")
 

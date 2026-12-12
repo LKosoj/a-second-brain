@@ -64,11 +64,12 @@ def format_reminder_confirmation(record: ReminderRecord) -> str:
     due = to_owner(record.due_at)
     days = (due.date() - _now().date()).days
     relative = "сегодня, " if days == 0 else "завтра, " if days == 1 else ""
-    return f"⏰ Напомню {relative}{due:%d.%m.%Y} в {due:%H:%M}: {record.text}"
+    return (f"⏰ Напомню\nДата: {relative}{due:%d.%m.%Y}\n"
+            f"Время: {due:%H:%M}\nТекст: {record.text}")
 
 
 async def create_reminder_from_text(
-    message: Message, text: str
+    message: Message, text: str, *, caption: str = ""
 ) -> ReminderRecord | None:
     """Parse and save a reminder; None when no time expression was understood.
 
@@ -79,6 +80,8 @@ async def create_reminder_from_text(
     reminder = parse_reminder(text, now)
     if reminder is None:
         return None
+    if caption:
+        reminder.text += f"\n\n{caption}"
     return await asyncio.to_thread(
         add_reminder, settings.vault_path, message.chat.id, reminder, now=now
     )

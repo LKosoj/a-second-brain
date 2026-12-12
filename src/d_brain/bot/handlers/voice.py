@@ -39,6 +39,7 @@ from d_brain.config import Settings, get_settings
 from d_brain.services.compiled_briefs import BRIEF_TYPES
 from d_brain.services.qmd import QmdService
 from d_brain.services.reminders import is_reminder_request
+from d_brain.services.secrets import scrub_secrets
 from d_brain.services.session import SessionStore
 from d_brain.services.source_links import (
     build_telegram_source_info,
@@ -105,9 +106,10 @@ async def _save_unrecognized(
         name_hint=f"voice-{message.message_id}",
     )
     source = build_telegram_source_info(message, language=settings.content_language)
+    caption = scrub_secrets(getattr(message, "caption", None) or "")[0]
     await asyncio.to_thread(
         storage.append_to_daily,
-        build_unrecognized_body(relative),
+        build_unrecognized_body(relative) + (f"\n\n{caption}" if caption else ""),
         timestamp,
         _entry_type(message),
         entry_statuses=[VOICE_UNRECOGNIZED_STATUS],
@@ -227,6 +229,9 @@ async def handle_voice(
             await _save_unrecognized(message, settings, storage, file_path, audio_bytes)
             return
 
+        caption = scrub_secrets(getattr(message, "caption", None) or "")[0]
+        content = f"{transcript}\n\n{caption}" if caption else transcript
+
         if (initial_state is not None and state is not None
             and await state.get_state() == initial_state
             and await state.get_data() == initial_data
@@ -241,7 +246,9 @@ async def handle_voice(
         # A forwarded recording is someone else's, so never a reminder.
         if message.forward_origin is None and is_reminder_request(transcript):
             try:
-                record = await create_reminder_from_text(message, transcript)
+                record = await create_reminder_from_text(
+                    message, transcript, caption=caption
+                )
             except Exception:
                 # The recording cannot be re-sent, so a failed reminder must
                 # not cost the transcript: fall through to the daily entry.
@@ -291,37 +298,46 @@ async def handle_voice(
         entry_type = _entry_type(message)
         await asyncio.to_thread(
             storage.append_to_daily,
-            transcript,
+            content,
             timestamp,
             entry_type,
             source=source,
             refresh_qmd=False,
         )
 
-        # Log to session
-        session = SessionStore(settings.vault_path)
-        session.append(
-            message.from_user.id,
-            "voice",
-            text=transcript,
-            kind=kind,
-            duration=media.duration,
-            msg_id=message.message_id,
-            source_ref=source.ref,
-            source_url=source.url,
-            forwarded=forwarded,
-        )
+        journal_failed = False
+        try:
+            session = SessionStore(settings.vault_path)
+            session.append(
+                message.from_user.id,
+                "voice",
+                text=transcript,
+                kind=kind,
+                duration=media.duration,
+                msg_id=message.message_id,
+                source_ref=source.ref,
+                source_url=source.url,
+                forwarded=forwarded,
+            )
+        except Exception:
+            journal_failed = True
+            logger.exception("Failed to log voice message")
 
         # Guarded on its own so it cannot reach the handler below (code
-        # review): the daily entry and the session record are already on
-        # disk, so a failure to *show* the transcript is not a failure to
+        # review): the daily entry is already on disk, so a failure to
+        # *show* the transcript is not a failure to
         # save it -- reported as "Ошибка: ...", it told the owner their voice
         # note was lost when it was not, which is the one wrong answer here
         # that invites re-recording over an entry that already exists.
+        journal_note = (
+            "\nНе удалось записать служебный журнал. Повторять отправку не нужно."
+            if journal_failed
+            else ""
+        )
         try:
             sent = await answer_text(
                 message,
-                f"🎤 {transcript}\n\n✓ Сохранено{reminder_note}",
+                f"🎤 {transcript}\n\n✓ Сохранено{reminder_note}{journal_note}",
                 parse_mode=None,
             )
             save_answer(
@@ -330,7 +346,7 @@ async def handle_voice(
                 settings.vault_path,
                 message.from_user.id,
                 transcript,
-                f"🎤 {transcript}\n\n✓ Сохранено{reminder_note}",
+                f"🎤 {transcript}\n\n✓ Сохранено{reminder_note}{journal_note}",
             )
         except Exception:
             logger.exception("Failed to deliver voice transcript confirmation")

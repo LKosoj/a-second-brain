@@ -247,7 +247,7 @@ def test_daily_entry_memory_store_preserves_existing_mode(tmp_path: Path) -> Non
 
 
 def test_scheduled_digest_uses_daily_processed_entries() -> None:
-    digest = run_daily_process._build_scheduled_digest(
+    digest = run_daily_process.build_scheduled_digest(
         date(2026, 4, 4),
         {
             "processed_entries": 5,
@@ -1007,14 +1007,17 @@ def test_run_daily_process_sends_scheduled_digest_with_changes(
         (
             (
                 "**🧠 D-Brain — 2026-04-05**\n\n"
+                "**Todoist**\n"
+                "Создано задач: **1**\n"
+                "**Новые задачи**\n"
+                "- Проверить ranking qmd\n\n"
+                "**Записи**\n"
                 "Ежедневная обработка завершена.\n"
-                "Записей обработано: **5** | создано задач: **1** | "
-                "мыслей: **1** | CRM: **0**\n\n"
+                "Записей обработано: **5**\n"
+                "Мыслей: **1** | CRM: **0**\n\n"
                 "**Ключевые выводы**\n"
                 "- День сместился в qmd ranking tuning и recall contract.\n"
                 "- MEMORY.md очищен до durable operating context.\n\n"
-                "**Новые задачи**\n"
-                "- Проверить ranking qmd\n\n"
                 "run_id: daily-process-test (откат: a-second-brain recover "
                 f"daily-process-test --vault {tmp_path})"
             ),
@@ -1095,7 +1098,7 @@ def test_run_daily_process_sends_scheduled_digest_when_nothing_new(
 
 
 def test_build_scheduled_digest_keeps_periodic_cycles_when_daily_empty() -> None:
-    digest = run_daily_process._build_scheduled_digest(
+    digest = run_daily_process.build_scheduled_digest(
         date(2026, 4, 5),
         {
             "empty_daily": True,

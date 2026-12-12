@@ -44,10 +44,16 @@ class TodoistTask:
     recurring: bool = False
     completed: bool = False
     completed_at: datetime | None = None
+    project_id: str = ""
+    recurring_rule: str = ""
 
     @property
     def fingerprint(self) -> str:
-        return hashlib.sha256(f"{self.id}:{self.due}".encode()).hexdigest()[:10]
+        value = (
+            f"{self.id}:{self.due}:{self.content}:{self.recurring}:{self.recurring_rule}:"
+            f"{self.priority}:{self.project_id}"
+        )
+        return hashlib.sha256(value.encode()).hexdigest()[:10]
 
     def overdue(self, now: datetime) -> bool:
         if not self.due:
@@ -140,7 +146,13 @@ class TodoistTasks:
                     due=str(task.get("dueDate") or task.get("deadlineDate") or ""),
                     priority=str(task.get("priority") or "p4"),
                     project=projects.get(str(task.get("projectId")), ""),
+                    project_id=str(task.get("projectId") or ""),
                     recurring=bool(task.get("recurring")),
+                    recurring_rule=(
+                        task["recurring"]
+                        if isinstance(task.get("recurring"), str)
+                        else ""
+                    ),
                 )
                 for task in data["tasks"]
                 if not task.get("checked")
@@ -151,13 +163,26 @@ class TodoistTasks:
                 raise TodoistTaskError("Todoist returned an incomplete task list")
             args["cursor"] = data["nextCursor"]
 
-    def complete(self, task: TodoistTask) -> None:
+    def complete(self, task: TodoistTask) -> bool:
         current = self._call("fetch-object", {"type": "task", "id": task.id})["object"]
         if current.get("checked"):
-            return
+            return False
         due = str(current.get("dueDate") or current.get("deadlineDate") or "")
         if due != task.due:
             raise TodoistTaskError("Срок задачи изменился. Обновите список.")
+        if (
+            str(current.get("content") or "") != task.content
+            or bool(current.get("recurring")) != task.recurring
+            or (
+                current.get("recurring")
+                if isinstance(current.get("recurring"), str)
+                else ""
+            )
+            != task.recurring_rule
+            or str(current.get("priority") or "p4") != task.priority
+            or str(current.get("projectId") or "") != task.project_id
+        ):
+            raise TodoistTaskError("Задача изменилась. Обновите список.")
         try:
             result = self._call("complete-tasks", {"ids": [task.id]})
         except TodoistTaskError as exc:
@@ -168,6 +193,8 @@ class TodoistTasks:
             raise TodoistTaskError(
                 "Todoist не подтвердил выполнение. Обновите список перед повтором."
             )
+
+        return True
 
     def reopen(self, task: TodoistTask) -> None:
         current = self._call("fetch-object", {"type": "task", "id": task.id})["object"]

@@ -190,3 +190,41 @@ def test_reply_failure_after_save_is_not_reported_as_lost(
 
     assert "voice_unrecognized" in _daily(tmp_path)
     assert answers == []
+
+
+@pytest.mark.parametrize("forwarded", [False, True])
+def test_audio_caption_survives_retry(
+    monkeypatch, tmp_path: Path, forwarded: bool
+) -> None:
+    from datetime import date
+
+    from d_brain.services.voice_retry import retry_unrecognized_voice
+
+    _patch(monkeypatch, tmp_path, _Failing)
+    message = _message(forwarded)
+    message.audio, message.voice = message.voice, None
+    message.caption = "Подпись записи"
+    _run(message)
+    assert _daily(tmp_path).count("Подпись записи") == 1
+    retry_unrecognized_voice(
+        tmp_path / "vault", [date(2026, 10, 24)], lambda data: "Расшифровка"
+    )
+    assert _daily(tmp_path).count("Подпись записи") == 1
+    assert "Расшифровка" in _daily(tmp_path)
+
+
+def test_retry_preserves_caption_matching_unrecognized_note(monkeypatch, tmp_path):
+    from datetime import date
+
+    from d_brain.services.voice_retry import retry_unrecognized_voice
+
+    _patch(monkeypatch, tmp_path, _Failing)
+    message = _message()
+    message.audio, message.voice = message.voice, None
+    message.caption = "Не распознано"
+    _run(message)
+    retry_unrecognized_voice(
+        tmp_path / "vault", [date(2026, 10, 24)], lambda data: "Расшифровка"
+    )
+    assert _daily(tmp_path).count("Не распознано") == 1
+    assert _daily(tmp_path).count("Расшифровка") == 1

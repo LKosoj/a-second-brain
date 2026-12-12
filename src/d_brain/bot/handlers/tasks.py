@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 from contextlib import suppress
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from html import escape
 from typing import cast
 from zoneinfo import ZoneInfo
@@ -54,6 +54,7 @@ def build_tasks_view(
     items: list[TodoistTask],
     page: int,
     now: datetime,
+    loaded_at: datetime | None = None,
 ) -> tuple[str, InlineKeyboardMarkup, InputRichMessage]:
     pending = [task for task in items if not task.completed]
     overdue = sum(task.overdue(now) for task in pending)
@@ -61,9 +62,13 @@ def build_tasks_view(
         f"Дела на сегодня · {now:%d.%m.%Y}\n"
         f"Сегодня: {len(pending) - overdue} · Просрочено: {overdue}"
     )
+    if loaded_at is not None:
+        header += f"\nОбновлено: {loaded_at:%d.%m.%Y %H:%M}"
     lines = [header, ""]
     body = f"<h3>Дела на сегодня · {now:%d.%m.%Y}</h3>"
     body += f"<p>Сегодня: {len(pending) - overdue} · Просрочено: {overdue}</p>"
+    if loaded_at is not None:
+        body += f"<p>Обновлено: {loaded_at:%d.%m.%Y %H:%M}</p>"
     if not pending:
         lines.append("На сегодня открытых задач нет.")
         body += "<p>На сегодня открытых задач нет.</p>"
@@ -168,7 +173,9 @@ def build_tasks_view(
 
 async def render_tasks(bot: Bot, session: DashboardSession) -> None:
     now = datetime.now(ZoneInfo(session.task_timezone))
-    text, keyboard, rich = build_tasks_view(session.task_items, session.task_page, now)
+    text, keyboard, rich = build_tasks_view(
+        session.task_items, session.task_page, now, session.task_loaded_at
+    )
     session.current_screen = "tasks"
     await render_dashboard(
         bot,
@@ -244,17 +251,25 @@ async def show_tasks(
         )
         created_message = False
         client = TodoistTasks(settings.vault_path, settings.todoist_api_key)
+        started_at = datetime.now(UTC)
         timezone, items = await asyncio.to_thread(client.today)
+        now = datetime.now(ZoneInfo(timezone))
+        if started_at.astimezone(ZoneInfo(timezone)).date() != now.date():
+            started_at = datetime.now(UTC)
+            timezone, items = await asyncio.to_thread(client.today)
+            now = datetime.now(ZoneInfo(timezone))
+            if started_at.astimezone(ZoneInfo(timezone)).date() != now.date():
+                raise TodoistTaskError("Дата изменилась во время загрузки")
         if (
             session.current_screen != "tasks"
             or get_dashboard_session(chat_id) is not session
         ):
             return
-        now = datetime.now(ZoneInfo(timezone))
         items.sort(
             key=lambda task: (task.overdue(now), task.priority, task.due, task.id)
         )
         session.task_timezone = timezone
+        session.task_loaded_at = now
         session.task_items = items
         await render_tasks(bot, session)
     except Exception:
@@ -313,6 +328,9 @@ async def _reopen_task(
     state: FSMContext,
 ) -> None:
     now = datetime.now(ZoneInfo(session.task_timezone))
+    if item.recurring:
+        await query.answer("Повторяющуюся задачу нельзя вернуть.")
+        return
     if not item.completed:
         await query.answer("Задача уже открыта.")
         return
@@ -430,6 +448,13 @@ async def handle_task_callback(
     if session.task_busy:
         await query.answer("Подождите, задача обновляется.")
         return
+    if (
+        session.task_loaded_at is not None
+        and session.task_loaded_at.date()
+        != datetime.now(ZoneInfo(session.task_timezone)).date()
+    ):
+        await show_tasks(bot, session.chat_id, message.message_id, query=query)
+        return
     parts = (query.data or "").split(":")
     if len(parts) == 3 and parts[1] == "page" and parts[2].isdigit():
         await query.answer()
@@ -470,9 +495,11 @@ async def handle_task_callback(
         await state.clear()
         settings = get_settings()
         client = TodoistTasks(settings.vault_path, settings.todoist_api_key)
-        await asyncio.to_thread(client.complete, item)
+        completed_now = await asyncio.to_thread(client.complete, item)
         item.completed = True
-        item.completed_at = datetime.now(ZoneInfo(session.task_timezone))
+        item.completed_at = (
+            datetime.now(ZoneInfo(session.task_timezone)) if completed_now else None
+        )
     except TodoistTaskError as exc:
         await answer_text(message, str(exc), parse_mode=None)
         return
@@ -487,7 +514,7 @@ async def handle_task_callback(
     await _redraw_or_warn(
         bot, message, session, "Задача выполнена. Для обновления списка откройте меню."
     )
-    if item.recurring:
+    if item.recurring and completed_now:
         await answer_text(
             message,
             "Повторяющаяся задача: срок уже перенесён на следующий раз, "

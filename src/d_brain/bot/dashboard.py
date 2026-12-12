@@ -203,6 +203,7 @@ class DashboardSession:
     learning_lessons: list[LearningLesson] = field(default_factory=list)
     task_items: list[TodoistTask] = field(default_factory=list)
     task_timezone: str = "UTC"
+    task_loaded_at: datetime | None = None
     task_page: int = 0
     task_busy: bool = False
 
@@ -677,7 +678,7 @@ def build_section_keyboard(section: DashboardScreen) -> InlineKeyboardMarkup:
         ],
         "help": [],
     }[section]
-    back = "menu:more" if section == "help" else "menu:home"
+    back = "menu:more" if section in {"help", "processing"} else "menu:home"
     return _keyboard([*rows, navigation_row(back)])
 
 
@@ -813,7 +814,7 @@ def build_file_roots_keyboard(roots: list[BrowserRoot]) -> InlineKeyboardMarkup:
         [(root.label, f"menu:filesroot:{root.id}")]
         for root in roots
     ]
-    rows.append(navigation_row())
+    rows.append(navigation_row("menu:more"))
     return _keyboard(rows)
 
 

@@ -161,6 +161,46 @@ def parse_reminder(text: str, now: datetime) -> Reminder | None:
     remainder = text.strip()[trigger_match.end() :]
     remainder = _LEADING_FILLER_RE.sub("", remainder, count=1)
 
+    expanded_clock = re.match(
+        r"^((?:сегодня|завтра|послезавтра)\s*,?\s+)?в\s+(\d{1,2})"
+        r"(?:\s+час(?:а|ов)?\s+(\d{1,2})\s+минут[ауы]?\b"
+        r"|[-–](\d{2})(?=\s|,|$)|\s+(\d{2})(?=\s|,|$))\s*",
+        remainder,
+        re.IGNORECASE,
+    )
+    if expanded_clock:
+        # In «в 9 15 декабря» the second number is the day of the month.
+        spaced = expanded_clock.group(5)
+        if not spaced or not _DATE_RE.match(remainder[expanded_clock.start(5) :]):
+            minute = expanded_clock.group(3) or expanded_clock.group(4) or spaced
+            remainder = (
+                f"{expanded_clock.group(1) or ''}в {expanded_clock.group(2)}:"
+                f"{int(minute):02d} " + remainder[expanded_clock.end() :]
+            )
+
+    clock_match = _CLOCK_RE.match(remainder)
+    if clock_match:
+        tail = remainder[clock_match.end() :]
+        calendar_date = _DATE_RE.match(tail)
+        if calendar_date:
+            if calendar_date.group(4):
+                return None
+            remainder = (
+                f"{calendar_date.group().strip()} {clock_match.group().strip()} "
+                + tail[calendar_date.end() :]
+            )
+        elif re.match(r"^\d{1,2}\s+(?:" + "|".join(_MONTHS) + r")\b", tail, re.I):
+            return None
+
+    relative_days = re.match(
+        r"^через\s+(\d+)\s+(?:день|дня|дней)\s+(\d+)\s+час(?:а|ов)?\b\s*",
+        remainder,
+        re.IGNORECASE,
+    )
+    if relative_days:
+        hours = int(relative_days.group(1)) * 24 + int(relative_days.group(2))
+        remainder = f"через {hours} часов " + remainder[relative_days.end() :]
+
     clock_day = re.match(
         r"^в\s+(\d{1,2})(?:[:.](\d{2}))?\s+(сегодня|завтра|послезавтра)\b\s*,?\s*",
         remainder,
@@ -196,9 +236,10 @@ def parse_reminder(text: str, now: datetime) -> Reminder | None:
             result is None
             or not result.text
             or re.match(
-                r"^(?:в\s+\d|\d{1,2}[:.]|(?:и\s+)?\d+\s+минут[ауы]?\b|"
-                r"(?:час(?:а|ов)?\s+)?(?:утра|дня|вечера|ночи|утром|дн[её]м|"
-                r"вечером|ночью)\b)",
+                r"^(?:в\s+\d|[-–]\d|\d{1,2}[-–:.]|"
+                r"(?:и\s+)?\d+\s+(?:час(?:а|ов)?|минут[ауы]?)\b|"
+                r"(?:минут[ауы]?|час(?:а|ов)?|утра|дня|вечера|ночи|"
+                r"утром|дн[её]м|вечером|ночью)\b)",
                 result.text,
                 re.IGNORECASE,
             )

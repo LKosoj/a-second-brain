@@ -682,7 +682,12 @@ class VaultStorage:
         return f"{old_block[: ref_match.end()]}{nl}{nl}{rendered}{trailing}"
 
     def _replace_caption(
-        self, old_block: str, old_caption: str, caption: str, newline: bytes
+        self,
+        old_block: str,
+        old_caption: str,
+        caption: str,
+        newline: bytes,
+        source_ref: str,
     ) -> str | None:
         """Swap the old caption for the new one, but only as a whole line.
 
@@ -692,16 +697,43 @@ class VaultStorage:
         old = old_caption.strip()
         if not old:
             return None
-        position = old_block.find(old)
+        sections = list(re.finditer(r"^### Фото \d+\s*$", old_block, re.MULTILINE))
+        start, stop = 0, len(old_block)
+        if sections:
+            matching = []
+            for i, section in enumerate(sections):
+                end = (
+                    sections[i + 1].start() if i + 1 < len(sections) else len(old_block)
+                )
+                if any(
+                    m.group(1) == source_ref
+                    for m in _TELEGRAM_REF_RE.finditer(old_block, section.end(), end)
+                ):
+                    matching.append((section.end(), end))
+            if len(matching) != 1:
+                return None
+            start, stop = matching[0]
+        analysis_heading = re.search(
+            r"^(?:AI-описание|AI description|OCR|Описание ИИ):\s*$",
+            old_block[start:stop],
+            re.MULTILINE,
+        )
+        if analysis_heading:
+            stop = start + analysis_heading.start()
+        position = old_block.find(old, start, stop)
+        matches = []
         while position != -1:
             end = position + len(old)
             if (position == 0 or old_block[position - 1] == "\n") and (
                 end == len(old_block) or old_block[end] in "\r\n"
             ):
-                rendered = self._render_with_newline(caption, newline).decode("utf-8")
-                return old_block[:position] + rendered + old_block[end:]
-            position = old_block.find(old, position + 1)
-        return None
+                matches.append((position, end))
+            position = old_block.find(old, position + 1, stop)
+        if len(matches) != 1:
+            return None
+        position, end = matches[0]
+        rendered = self._render_with_newline(caption, newline).decode("utf-8")
+        return old_block[:position] + rendered + old_block[end:]
 
     def edit_daily_entry(
         self,
@@ -715,7 +747,8 @@ class VaultStorage:
 
         Returns "replaced", "unchanged", "processed" (the nightly pass has
         already read the entry, so it is left alone), "no_caption" (the photo
-        entry exists but had no caption to replace) or "missing" (no entry
+        entry exists but had no caption to replace), "shared_caption" (one
+        caption represents the entire album) or "missing" (no entry
         with this ref, or the old caption is not in it). Search, status check
         and write happen under the same locks, so a parallel append or the
         nightly marking cannot slip in between. ``old_caption`` switches from
@@ -745,9 +778,16 @@ class VaultStorage:
                     return "no_caption"
                 else:
                     replaced = self._replace_caption(
-                        old_block, old_caption, body, newline
+                        old_block, old_caption, body, newline, source_ref
                     )
                     if replaced is None:
+                        # One album caption can represent several identical
+                        # captions. An edit of one photo must not replace them all.
+                        first = re.search(r"^### Фото 1\s*$", old_block, re.M)
+                        if first and old_block[: first.start()].strip().endswith(
+                            old_caption.strip()
+                        ):
+                            return "shared_caption"
                         return "missing"
                     new_block = replaced
                 if new_block == old_block:

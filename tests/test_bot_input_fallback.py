@@ -409,7 +409,7 @@ async def test_voice_reminder_creation_crash_still_saves_transcript_to_daily(
 ) -> None:
     answers = _patch_voice(monkeypatch, tmp_path, "напомни завтра в 10 позвонить Ивану")
 
-    async def boom(message, text):  # noqa: ANN001, ANN202
+    async def boom(message, text, *, caption):  # noqa: ANN001, ANN202
         raise RuntimeError("disk full")
 
     monkeypatch.setattr(voice_handler, "create_reminder_from_text", boom)
@@ -844,9 +844,10 @@ async def test_error_replies_do_not_leak_exception_text(
 
     assert answers, "handler must answer, not stay silent"
     assert all(SECRET not in answer for answer in answers)
-    assert any(
-        answer.lstrip("❌ ").startswith("Не удалось") for answer in answers
-    )
+    if scenario is _leak_voice:
+        assert any("Повторять отправку не нужно" in answer for answer in answers)
+    else:
+        assert any(answer.lstrip("❌ ").startswith("Не удалось") for answer in answers)
 
 
 async def test_unknown_command_session_failure_still_confirms_save(
@@ -1051,3 +1052,79 @@ async def test_forward_preserves_location_or_video_metadata(
         assert "12.345000, 23.456000" in body and "openstreetmap.org" in body
         if kind == "venue":
             assert "Парк, Улица 1" in body
+
+
+@pytest.mark.parametrize("forwarded", [False, True])
+async def test_audio_caption_saved_with_transcript(
+    monkeypatch, tmp_path: Path, forwarded: bool
+) -> None:
+    _patch_voice(monkeypatch, tmp_path, "расшифровка")
+    origin = (
+        SimpleNamespace(type="hidden_user", sender_user_name="Тест", date=None)
+        if forwarded
+        else None
+    )
+    message = _voice_message(audio=_VOICE, forward_origin=origin)
+    message.caption = "подпись аудио"
+    await voice_handler.handle_voice(message, _FakeBot())
+    assert _daily_text(tmp_path).count("подпись аудио") == 1
+    assert "расшифровка" in _daily_text(tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["video", "location", "contact"])
+async def test_fallback_log_failure_confirms_saved(
+    monkeypatch, tmp_path: Path, kind: str
+) -> None:
+    answers = _patch_fallback(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        fallback_handler.SessionStore,
+        "append",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("log")),
+    )
+    message = _real_message(text="example")
+    await fallback_handler._save_entry(message, kind, "данные")
+    assert _daily_text(tmp_path).count("данные") == 1
+    assert "Сохранено" in answers[0]
+    assert "Повторять отправку не нужно" in answers[0]
+
+
+async def test_voice_log_failure_confirms_saved(monkeypatch, tmp_path: Path) -> None:
+    answers = _patch_voice(monkeypatch, tmp_path, "расшифровка")
+    monkeypatch.setattr(
+        voice_handler.SessionStore,
+        "append",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("log")),
+    )
+    await voice_handler.handle_voice(_voice_message(voice=_VOICE), _FakeBot())
+    assert _daily_text(tmp_path).count("расшифровка") == 1
+    assert "Повторять отправку не нужно" in answers[0]
+
+
+async def test_audio_caption_in_reminder_and_not_as_command(monkeypatch, tmp_path):
+    _patch_voice(monkeypatch, tmp_path, "напомни завтра в 10 позвонить")
+    message = _voice_message(audio=_VOICE)
+    message.caption = "Важная подпись"
+    await voice_handler.handle_voice(message, _FakeBot())
+    from d_brain.services.reminders import list_pending
+
+    records = list_pending(tmp_path)
+    assert len(records) == 1
+    assert "Важная подпись" in records[0].text
+
+    _patch_voice(monkeypatch, tmp_path, "Обычная запись")
+    message = _voice_message(audio=_VOICE)
+    message.caption = "напомни завтра в 10 позвонить"
+    await voice_handler.handle_voice(message, _FakeBot())
+    assert "напомни завтра в 10 позвонить" in _daily_text(tmp_path)
+    assert len(list_pending(tmp_path)) == 1
+
+
+async def test_audio_caption_does_not_complete_an_incomplete_reminder(
+    monkeypatch, tmp_path
+):
+    _patch_voice(monkeypatch, tmp_path, "напомни завтра в 10")
+    message = _voice_message(audio=_VOICE)
+    message.caption = "Позвонить"
+    await voice_handler.handle_voice(message, _FakeBot())
+    assert list_pending(tmp_path) == []
+    assert "Позвонить" in _daily_text(tmp_path)

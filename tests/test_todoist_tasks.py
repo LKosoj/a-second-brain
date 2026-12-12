@@ -92,12 +92,14 @@ def test_completion_requires_confirmation_and_skips_already_done(
     client = TodoistTasks(tmp_path)
     call = Mock(
         side_effect=[
-            {"object": {"dueDate": "2026-10-21", "checked": already_done}},
+            {"object": {"dueDate": "2026-10-21", "content": "Example task",
+                        "checked": already_done}},
             {"completed": ["example"]},
         ]
     )
     monkeypatch.setattr(client, "_call", call)
-    client.complete(TodoistTask("example", "Example task", "2026-10-21"))
+    result = client.complete(TodoistTask("example", "Example task", "2026-10-21"))
+    assert result is (not already_done)
     assert call.call_count == (1 if already_done else 2)
 
 
@@ -108,7 +110,7 @@ def test_failed_completion_is_not_reported_as_success(tmp_path, monkeypatch):
         "_call",
         Mock(
             side_effect=[
-                {"object": {"dueDate": "2026-10-21"}},
+                {"object": {"dueDate": "2026-10-21", "content": "Example task"}},
                 {"completed": [], "failures": [{"item": "example", "error": "denied"}]},
             ]
         ),
@@ -267,3 +269,47 @@ def test_mcp_cli_call_timeout_kills_group(tmp_path, monkeypatch):
         time.sleep(0.05)
     else:
         raise AssertionError("grandchild survived the timeout")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"content": "Changed"}, {"recurring": True},
+     {"priority": "p1"}, {"projectId": "other"}],
+)
+def test_changed_task_is_not_completed(tmp_path, monkeypatch, change):
+    client = TodoistTasks(tmp_path)
+    current = {"content": "Example task", "dueDate": "2026-10-21", "recurring": False}
+    current.update(change)
+    call = Mock(return_value={"object": current})
+    monkeypatch.setattr(client, "_call", call)
+    with pytest.raises(TodoistTaskError, match="изменилась"):
+        client.complete(TodoistTask("example", "Example task", "2026-10-21"))
+    assert call.call_count == 1
+
+
+def test_fingerprint_changes_with_content_and_recurrence():
+    original = TodoistTask("example", "Task", "2026-10-21")
+    changed = TodoistTask("example", "Changed", "2026-10-21")
+    recurring = TodoistTask("example", "Task", "2026-10-21", recurring=True)
+    assert original.fingerprint != changed.fingerprint
+    assert original.fingerprint != recurring.fingerprint
+
+
+def test_changed_recurrence_rule_does_not_complete(tmp_path, monkeypatch):
+    client = TodoistTasks(tmp_path)
+    call = Mock(
+        return_value={
+            "object": {
+                "content": "Task",
+                "dueDate": "2026-12-12",
+                "recurring": "every week",
+            }
+        }
+    )
+    monkeypatch.setattr(client, "_call", call)
+    task = TodoistTask(
+        "1", "Task", "2026-12-12", recurring=True, recurring_rule="every day"
+    )
+    with pytest.raises(TodoistTaskError, match="изменилась"):
+        client.complete(task)
+    assert call.call_count == 1

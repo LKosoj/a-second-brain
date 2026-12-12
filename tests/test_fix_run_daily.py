@@ -26,7 +26,7 @@ from d_brain.services.processor import INTERACTIVE_MODE, SCHEDULED_MODE, CliProc
 
 
 def test_scheduled_digest_shows_tasks_missing_from_todoist():
-    text = run_daily_process._build_scheduled_digest(
+    text = run_daily_process.build_scheduled_digest(
         date(2026, 10, 15),
         {
             "daily": {"processed_entries": 2},
@@ -44,7 +44,7 @@ def test_scheduled_digest_shows_tasks_missing_from_todoist():
 
 
 def test_scheduled_digest_shows_daily_error_and_maintenance_sections():
-    text = run_daily_process._build_scheduled_digest(
+    text = run_daily_process.build_scheduled_digest(
         date(2026, 10, 15),
         {
             "daily_error": "Processing timed out",
@@ -130,7 +130,7 @@ def test_main_exits_nonzero_but_still_notifies_when_only_daily_failed(
 
 
 def test_scheduled_digest_distinguishes_interval_skip_from_execution():
-    text = run_daily_process._build_scheduled_digest(
+    text = run_daily_process.build_scheduled_digest(
         date(2026, 10, 15),
         {"periodic_cycles": [
             {"label": "Уход за вики", "result": {"status": "skipped-interval"}},
@@ -215,7 +215,7 @@ def test_digest_takeaways_excludes_archived_compiled_changes(
 
     assert captured == ([expected] if expected else [])
     assert takeaways == (["Полезный вывод за сегодня."] if expected else [])
-    digest = run_daily_process._build_scheduled_digest(
+    digest = run_daily_process.build_scheduled_digest(
         date(2026, 10, 4), result, {}, takeaways=takeaways
     )
     assert "summaries/compile/2026-10-04.md" in digest
@@ -297,7 +297,7 @@ def test_takeaways_fallback_does_not_hide_new_thoughts_section(
     tmp_path: Path, monkeypatch
 ) -> None:
     """The fallback warning used to be smuggled into the ``takeaways`` list,
-    and ``_build_scheduled_digest`` hides "Новые мысли" whenever takeaways
+    and ``build_scheduled_digest`` hides "Новые мысли" whenever takeaways
     are non-empty (it assumes the LLM summary already covered them). A
     fallback error is not a real summary, so thoughts must still show up
     alongside the warning."""
@@ -900,6 +900,6 @@ def test_digest_keeps_previous_day_when_today_empty():
             "entry_counts": {"processed": 2, "skipped": 1, "deferred": 1}
         },
     }
-    digest = run_daily_process._build_scheduled_digest(date(2026, 9, 3), result, {})
+    digest = run_daily_process.build_scheduled_digest(date(2026, 9, 3), result, {})
     assert "Вчера: обработано 2, пропущено 1, отложено 1" in digest
     assert "За 03.09.2026 новых записей не было" in digest

@@ -1864,7 +1864,17 @@ class CliProcessor:
             self._save_pending_todoist_tasks([])
             # Todoist returned ids for only some tasks: do not retry the rest
             # (they may exist already), but keep them visible.
-            self._todoist_unconfirmed = list(result.unconfirmed)
+            remaining = list(enumerate(outgoing))
+            self._todoist_unconfirmed = []
+            for unconfirmed in result.unconfirmed:
+                for position in range(len(remaining) - 1, -1, -1):
+                    index, sent_task = remaining[position]
+                    if sent_task == unconfirmed:
+                        self._todoist_unconfirmed.append(tasks[index])
+                        remaining.pop(position)
+                        break
+                else:
+                    self._todoist_unconfirmed.append(unconfirmed)
             return result.created
         if result.status is TodoistCreateStatus.UNCONFIRMED:
             self._save_pending_todoist_tasks([])
@@ -2407,7 +2417,11 @@ class CliProcessor:
             ):
                 continue
             raw = raw_entries[raw_index]
-            if raw.entry_type == "d-brain" or "voice_unrecognized" in raw.statuses:
+            if (
+                raw.entry_type == "d-brain"
+                or "voice_unrecognized" in raw.statuses
+                or ENTRY_STATUS_ALREADY_PROCESSED in raw.statuses
+            ):
                 continue
             claimed.append((raw.time, raw.entry_type, digests[raw_index]))
         return claimed
@@ -5093,16 +5107,41 @@ vault answer artifacts, such as matplotlib charts, is allowed.
                 self._restricted_mode = True
                 try:
                     previous_result = None
+                    earlier_retry: dict[str, Any] = {
+                        "execute_data": {"tasks_pending": []}
+                    }
                     previous_day = (day or owner_today()) - timedelta(days=1)
                     if catch_up and self._daily_has_processable_entries(
                         self._get_daily_file(previous_day)
                     ):
+                        earlier_retry["execute_data"]["tasks_pending"] = (
+                            self._load_pending_todoist_tasks()
+                        )
                         previous_result = self.process_daily(
                             previous_day, mode=SCHEDULED_MODE
                         )
+                        previous_data = previous_result.get("execute_data", {})
+                        remaining = {
+                            task_identity(task)
+                            for task in self._load_pending_todoist_tasks()
+                        }
+                        old_pending = earlier_retry["execute_data"]["tasks_pending"]
+                        delivery = {
+                            **previous_data,
+                            "retried_pending": [
+                                task
+                                for task in old_pending
+                                if task_identity(task) not in remaining
+                            ],
+                        }
+                        self._settle_retries(earlier_retry, delivery)
                     result = self._run_scheduled_cycle_locked(
                         day, previous_daily=previous_result
                     )
+                    for key in ("tasks_created", "tasks_unconfirmed"):
+                        result.setdefault(f"retry_{key}", []).extend(
+                            earlier_retry["execute_data"].get(key, [])
+                        )
                     if previous_result is not None:
                         result["previous_daily"] = previous_result
                         if "error" in previous_result:

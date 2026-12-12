@@ -484,7 +484,8 @@ def patch_client(monkeypatch, **methods):
 async def test_complete_records_time_and_explains_recurring(monkeypatch, recurring):
     task, _session, query = task_and_query()
     task.recurring = recurring
-    patch_client(monkeypatch, complete=Mock())
+    query.data = f"tasks:complete:{task.id}:{task.fingerprint}"
+    patch_client(monkeypatch, complete=Mock(return_value=True))
     reply = AsyncMock()
     monkeypatch.setattr(tasks, "answer_text", reply)
     await tasks.handle_task_callback(query, None, SimpleNamespace(clear=AsyncMock()))
@@ -612,3 +613,124 @@ async def test_complete_sets_busy_before_first_await(monkeypatch):
     assert client.complete.call_count == 1
     assert task.completed
     assert not session.task_busy
+
+
+def test_loaded_time_is_visible_in_both_views():
+    loaded = datetime(2026, 12, 12, 13, 30, tzinfo=ZoneInfo("UTC"))
+    text, keyboard, rich = tasks.build_tasks_view([], 0, loaded, loaded)
+    assert "Обновлено: 12.12.2026 13:30" in text
+    assert "Обновлено: 12.12.2026 13:30" in rich.html
+    assert "menu:tasks" in rich.html
+    assert any(
+        button.callback_data == "menu:tasks"
+        for row in keyboard.inline_keyboard for button in row
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["page:1", "complete:example:old"])
+async def test_old_day_refreshes_without_executing_old_action(monkeypatch, action):
+    _task, session, query = task_and_query()
+    session.task_loaded_at = datetime.now(ZoneInfo("UTC")) - timedelta(days=1)
+    query.data = f"tasks:{action}"
+    show = AsyncMock()
+    monkeypatch.setattr(tasks, "show_tasks", show)
+    state = SimpleNamespace(clear=AsyncMock())
+    await tasks.handle_task_callback(query, None, state)
+    show.assert_awaited_once_with(None, 1, 42, query=query)
+    state.clear.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_already_completed_task_has_no_reopen_window(monkeypatch):
+    task, _session, query = task_and_query()
+    patch_client(monkeypatch, complete=Mock(return_value=False))
+    await tasks.handle_task_callback(query, None, SimpleNamespace(clear=AsyncMock()))
+    assert task.completed and task.completed_at is None
+
+
+@pytest.mark.asyncio
+async def test_recurring_task_cannot_be_reopened_by_old_button(monkeypatch):
+    task, _session, query = task_and_query("reopen")
+    task.recurring = True
+    task.completed = True
+    task.completed_at = datetime.now(ZoneInfo("UTC"))
+    query.data = f"tasks:reopen:{task.id}:{task.fingerprint}"
+    client, _ = patch_client(monkeypatch, reopen=Mock())
+    await tasks.handle_task_callback(query, None, SimpleNamespace(clear=AsyncMock()))
+    client.reopen.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["menu:tasks", "menu:reporttasks"])
+async def test_busy_task_menu_keeps_wait_state(monkeypatch, action):
+    from d_brain.bot.handlers import menu
+
+    _task, session, query = task_and_query()
+    session.task_busy = True
+    query.data = action
+    monkeypatch.setattr(menu, "get_settings", lambda: SimpleNamespace())
+    state = SimpleNamespace(clear=AsyncMock())
+    await menu.handle_menu_callback(query, None, state)
+    state.clear.assert_not_awaited()
+    assert "Подождите" in query.answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exists", [False, True])
+async def test_daily_view_preserves_wait_state(monkeypatch, tmp_path, exists):
+    from d_brain.bot.handlers import menu
+
+    _task, _session, query = task_and_query()
+    query.data = "menu:daily:2026-12-12"
+    path = tmp_path / "day.md"
+    if exists:
+        path.write_text("entry")
+    monkeypatch.setattr(
+        menu, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    monkeypatch.setattr(
+        menu, "resolve_findable_file", lambda *a: path if exists else None
+    )
+    bot = SimpleNamespace(send_document=AsyncMock())
+    state = SimpleNamespace(clear=AsyncMock())
+    await menu.handle_menu_callback(query, bot, state)
+    state.clear.assert_not_awaited()
+    assert bot.send_document.await_count == int(exists)
+
+
+@pytest.mark.asyncio
+async def test_loading_across_midnight_fetches_new_day(monkeypatch):
+    from datetime import UTC
+
+    moments = iter(
+        [
+            datetime(2026, 12, 12, 23, 59, tzinfo=UTC),
+            datetime(2026, 12, 13, 0, 0, tzinfo=UTC),
+            datetime(2026, 12, 13, 0, 0, tzinfo=UTC),
+            datetime(2026, 12, 13, 0, 1, tzinfo=UTC),
+        ]
+    )
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(moments).astimezone(tz)
+
+    session = dashboard.get_dashboard_session(1)
+    old = TodoistTask("old", "Old", "2026-12-12")
+    new = TodoistTask("new", "New", "2026-12-13")
+    client = SimpleNamespace(today=Mock(side_effect=[("UTC", [old]), ("UTC", [new])]))
+    monkeypatch.setattr(tasks, "datetime", Clock)
+    monkeypatch.setattr(tasks, "TodoistTasks", lambda *args: client)
+    monkeypatch.setattr(
+        tasks,
+        "get_settings",
+        lambda: SimpleNamespace(vault_path="/fictional", todoist_api_key="key"),
+    )
+    monkeypatch.setattr(tasks, "render_dashboard", AsyncMock())
+    monkeypatch.setattr(tasks, "render_tasks", AsyncMock())
+    await tasks.show_tasks(None, 1, 42)
+    assert client.today.call_count == 2
+    assert session.task_items == [new]
+    assert session.task_loaded_at.date().isoformat() == "2026-12-13"

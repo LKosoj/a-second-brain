@@ -198,19 +198,23 @@ async def process_why_request(message: Message, query: str, state: FSMContext) -
 
     if outcome.status == "ambiguous":
         token = why_choices_token([choice.rel_path for choice in outcome.choices])
+        cancel_token, cancel = wait_cancel_button()
+        keyboard = build_why_choice_keyboard(outcome.choices, token)
+        keyboard.inline_keyboard.extend(cancel.inline_keyboard)
         await state.update_data(
             why_choices=[
                 {"rel_path": choice.rel_path, "title": choice.title}
                 for choice in outcome.choices
             ],
             why_choices_token=token,
+            wait_cancel_token=cancel_token,
             why_entered_at=wait_started_at(),
         )
         await state.set_state(WhyCommandState.waiting_for_input)
         await answer_text(
             message,
             build_why_ambiguous_text(query, len(outcome.choices)),
-            reply_markup=build_why_choice_keyboard(outcome.choices, token),
+            reply_markup=keyboard,
         )
         return
 

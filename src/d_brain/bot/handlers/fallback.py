@@ -89,9 +89,7 @@ async def _save_entry(message: Message, kind: str, text: str) -> None:
     settings = get_settings()
     try:
         storage = VaultStorage(settings.vault_path, settings.content_language)
-        source = build_telegram_source_info(
-            message, language=settings.content_language
-        )
+        source = build_telegram_source_info(message, language=settings.content_language)
         await asyncio.to_thread(
             storage.append_to_daily,
             text,
@@ -99,16 +97,8 @@ async def _save_entry(message: Message, kind: str, text: str) -> None:
             f"[{kind}]",
             source=source,
         )
-        SessionStore(settings.vault_path).append(
-            message.from_user.id,
-            kind,
-            text=text,
-            msg_id=message.message_id,
-            source_ref=source.ref,
-            source_url=source.url,
-        )
     except Exception:
-        logger.exception("Error processing %s message", kind)
+        logger.exception("Error saving %s message", kind)
         try:
             await answer_text(
                 message,
@@ -119,9 +109,32 @@ async def _save_entry(message: Message, kind: str, text: str) -> None:
             logger.exception("Failed to deliver %s failure report", kind)
         return
 
+    journal_failed = False
+    try:
+        SessionStore(settings.vault_path).append(
+            message.from_user.id,
+            kind,
+            text=text,
+            msg_id=message.message_id,
+            source_ref=source.ref,
+            source_url=source.url,
+        )
+    except Exception:
+        journal_failed = True
+        logger.exception("Failed to log %s message", kind)
+
     # Separate from the save above: a failed confirmation is not a lost entry.
     try:
-        await answer_text(message, capture_confirmation(message), parse_mode=None)
+        await answer_text(
+            message,
+            capture_confirmation(message)
+            + (
+                "\nНе удалось записать служебный журнал. Повторять отправку не нужно."
+                if journal_failed
+                else ""
+            ),
+            parse_mode=None,
+        )
     except Exception:
         logger.exception("Failed to deliver %s confirmation", kind)
 

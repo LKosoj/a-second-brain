@@ -10,14 +10,14 @@ from d_brain.services.processor import CliProcessor
 @pytest.mark.parametrize("status", [{}, {"empty_daily": True}, {"daily_error": "boom"}])
 def test_disabled_notice_is_first_and_once(status):
     result = {**status, "disabled_steps_notice": "⛔ Отключены: проверка"}
-    text = run_daily_process._build_scheduled_digest(date(2026, 12, 12), result, {})
+    text = run_daily_process.build_scheduled_digest(date(2026, 12, 12), result, {})
     assert text.count("⛔ Отключены: проверка") == 1
     assert (
         text.index("⛔ Отключены") < text.index("За 12.12.2026")
         if "За 12.12.2026" in text
         else True
     )
-    assert "⛔ Отключены" not in run_daily_process._build_scheduled_digest(
+    assert "⛔ Отключены" not in run_daily_process.build_scheduled_digest(
         date(2026, 12, 12), status, {}
     )
 
@@ -78,7 +78,7 @@ def test_reflect_failure_keeps_executed_results(tmp_path, monkeypatch):
     result = processor.process_daily(day, mode="scheduled")
     assert result["error"] == "reflect failed"
     assert result["execute_data"] == payload
-    digest = run_daily_process._build_scheduled_digest(day, result, payload)
+    digest = run_daily_process.build_scheduled_digest(day, result, payload)
     assert "Не подтверждено, проверьте в Todoist: **1**" in digest
     assert "reflect failed" in digest
 
@@ -160,7 +160,7 @@ def test_yesterday_retry_is_reported_for_yesterday(tmp_path, monkeypatch, succee
     )
     monkeypatch.setattr(processor, "_refresh_qmd_index", lambda: None)
     result = processor.run_scheduled_cycle(day, catch_up=True)
-    digest = run_daily_process._build_scheduled_digest(day, result, {})
+    digest = run_daily_process.build_scheduled_digest(day, result, {})
     assert today_data["tasks_created"] == [{**task, "id": "2"}]
     if not succeeded:
         assert "Вчера — Ждут повтора: Проверить макет" in digest
