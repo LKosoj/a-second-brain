@@ -369,9 +369,18 @@ def test_normalize_query() -> None:
 
 class FakeState:
     def __init__(self, current_state: str | None = None) -> None:
+        from aiogram.fsm.storage.base import StorageKey
+        from aiogram.fsm.storage.memory import MemoryStorage
+
+        self.key = StorageKey(bot_id=1, chat_id=7, user_id=7)
+        self.storage = MemoryStorage()
         self.current_state = current_state
         self.data: dict[str, object] = {}
         self.cleared = False
+
+    @property
+    def results(self):
+        return self.storage.storage[find_handler._search_results(self).key].data
 
     async def get_state(self) -> str | None:
         return self.current_state
@@ -584,17 +593,17 @@ async def test_hostile_text_is_rendered_safely(vault, monkeypatch) -> None:  # n
 def _opened(vault: Path, hits=HITS):  # noqa: ANN001, ANN202
     state = FakeState()
     paths = [h.rel_path for h in hits]
-    state.data = {
+    state.results.update({
         "find_results": paths,
         "find_token": find_handler._results_token(paths),
-    }
+    })
     return state
 
 
 async def test_open_sends_file(vault, monkeypatch) -> None:  # noqa: ANN001
     _stub(monkeypatch, vault)
     state, bot = _opened(vault), FakeBot()
-    token = state.data["find_token"]
+    token = state.results["find_token"]
     query = FakeCallback(f"find:open:{token}:0", FakeMessage())
 
     await find_handler.handle_find_open(query, state, bot)
@@ -612,7 +621,7 @@ async def test_open_sends_file(vault, monkeypatch) -> None:  # noqa: ANN001
 async def test_open_stale(vault, monkeypatch, data) -> None:  # noqa: ANN001
     _stub(monkeypatch, vault)
     state, bot = _opened(vault), FakeBot()
-    query = FakeCallback(data.format(t=state.data["find_token"]), FakeMessage())
+    query = FakeCallback(data.format(t=state.results["find_token"]), FakeMessage())
 
     await find_handler.handle_find_open(query, state, bot)
 
@@ -643,7 +652,7 @@ async def test_open_file_replaced_by_symlink(vault, monkeypatch) -> None:  # noq
     target = vault / "notes" / "a.md"
     target.unlink()
     target.symlink_to(vault / "skills/private/x.md")
-    query = FakeCallback(f"find:open:{state.data['find_token']}:0", FakeMessage())
+    query = FakeCallback(f"find:open:{state.results['find_token']}:0", FakeMessage())
 
     await find_handler.handle_find_open(query, state, bot)
 
@@ -655,7 +664,7 @@ async def test_open_too_large(vault, monkeypatch) -> None:  # noqa: ANN001
     _stub(monkeypatch, vault)
     monkeypatch.setattr(find_handler, "TELEGRAM_MAX_DOCUMENT_BYTES", 1)
     state, bot = _opened(vault), FakeBot()
-    query = FakeCallback(f"find:open:{state.data['find_token']}:0", FakeMessage())
+    query = FakeCallback(f"find:open:{state.results['find_token']}:0", FakeMessage())
 
     await find_handler.handle_find_open(query, state, bot)
 
@@ -666,7 +675,7 @@ async def test_open_too_large(vault, monkeypatch) -> None:  # noqa: ANN001
 async def test_open_send_failure(vault, monkeypatch) -> None:  # noqa: ANN001
     _stub(monkeypatch, vault)
     state, bot = _opened(vault), FakeBot(fail=True)
-    query = FakeCallback(f"find:open:{state.data['find_token']}:0", FakeMessage())
+    query = FakeCallback(f"find:open:{state.results['find_token']}:0", FakeMessage())
 
     await find_handler.handle_find_open(query, state, bot)
 
@@ -831,7 +840,7 @@ async def test_partial_search_warning_keeps_result_buttons(vault, monkeypatch):
     message, state = FakeMessage(), FakeState()
     await find_handler.process_find_request(message, "тема", state)
     assert "только за сегодня и вчера" in message.answers[-1][0]
-    assert state.data["find_results"] == [hit.rel_path for hit in HITS]
+    assert state.results["find_results"] == [hit.rel_path for hit in HITS]
 
 
 def test_fresh_sixth_is_same_before_and_after_indexing(monkeypatch, vault):
@@ -864,7 +873,7 @@ async def test_search_pages_and_stale_buttons(vault, monkeypatch, count):
     assert (len(markup.inline_keyboard) == 2) == (count > 5)
     if count == 5:
         return
-    token = state.data["find_token"]
+    token = state.results["find_token"]
     edited = []
 
     async def edit(message, text, **kwargs):
@@ -899,3 +908,209 @@ def test_both_recent_days_fit_on_the_first_page(vault, monkeypatch):
     assert result.hits[:5] == tuple(older[:3] + fresh)
     assert len(result.hits) == 8
     assert vault_find.search_in_vault(vault, "q", limit=1).hits == (fresh[0],)
+
+
+def test_exact_normalized_name_is_ambiguous(vault, monkeypatch):
+    _write_notes(vault, "notes/Заметка #1.md", "notes/Заметка-1.md")
+    _fake_qmd(monkeypatch, json.dumps([_hit("notes/Заметка-1.md")]))
+    assert find_in_vault(vault, "q") == []
+
+
+def test_raw_exact_name_with_spaces_is_accepted(vault, monkeypatch):
+    _write_notes(vault, "notes/Имя с пробелами.md")
+    _fake_qmd(monkeypatch, json.dumps([_hit("notes/Имя с пробелами.md")]))
+    assert [h.rel_path for h in find_in_vault(vault, "q")] == [
+        "notes/Имя с пробелами.md"
+    ]
+
+
+async def test_menu_commands_preserve_search_and_clear_wait(vault, monkeypatch):
+    from d_brain.bot.handlers import menu
+
+    _stub(monkeypatch, vault)
+    monkeypatch.setattr(menu, "get_settings", lambda: SimpleNamespace(vault_path=vault))
+
+    async def render(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(menu, "render_home", render)
+    monkeypatch.setattr(menu, "render_file_roots", render)
+    message = FakeMessage()
+    message.from_user = None
+    state = _opened(vault)
+    original = state.results.copy()
+    for command in (menu.cmd_menu, menu.cmd_files):
+        state.current_state = FindCommandState.waiting_for_input.state
+        state.data["find_entered_at"] = 1
+        await command(message, FakeBot(), state)
+        assert state.current_state is None
+        assert not state.data and state.results == original
+
+
+async def test_report_tasks_double_click_during_send_and_retry(monkeypatch, tmp_path):
+    import asyncio
+
+    from d_brain.bot.handlers import menu, tasks
+
+    session = dashboard.DashboardSession(chat_id=987654)
+    monkeypatch.setattr(menu, "get_dashboard_session", lambda *a, **k: session)
+    monkeypatch.setattr(tasks, "get_dashboard_session", lambda *a, **k: session)
+    monkeypatch.setattr(
+        tasks, "get_settings",
+        lambda: SimpleNamespace(todoist_api_key="", vault_path=tmp_path),
+    )
+    started, release = asyncio.Event(), asyncio.Event()
+    sends, renders = [], []
+
+    async def send_message(chat_id, text):
+        sends.append(text)
+        started.set()
+        await release.wait()
+        return SimpleNamespace(message_id=7)
+
+    async def render(*args, **kwargs):
+        renders.append(kwargs["text"])
+
+    monkeypatch.setattr(tasks, "render_dashboard", render)
+    bot = SimpleNamespace(send_message=send_message)
+    q1 = FakeCallback("menu:reporttasks", FakeMessage())
+    q2 = FakeCallback("menu:reporttasks", FakeMessage())
+    def ctx(q):
+        return SimpleNamespace(
+            data=q.data, session=session, query=q, bot=bot, chat_id=session.chat_id
+        )
+    first = asyncio.create_task(menu._handle_core_callback(ctx(q1)))
+    await started.wait()
+    await menu._handle_core_callback(ctx(q2))
+    assert len(sends) == 1 and "Подождите" in q2.answer_calls[0][0]
+    release.set()
+    await first
+    assert len(renders) == 1 and not session.task_busy
+    await menu._handle_core_callback(ctx(q2))
+    assert len(sends) == 2 and not session.task_busy
+
+
+async def test_menu_callback_keeps_search_page_and_file(vault, monkeypatch):
+    from d_brain.bot.handlers import menu
+
+    _stub(monkeypatch, vault)
+    monkeypatch.setattr(menu, "get_settings", lambda: SimpleNamespace(vault_path=vault))
+    async def show(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(menu, "handle_reminders_list", show)
+    edits = []
+    async def edit(message, text, **kwargs):
+        edits.append(text)
+
+    monkeypatch.setattr(find_handler, "edit_text", edit)
+    hits = [FindHit("notes/a.md", str(i), "") for i in range(6)]
+    state = _opened(vault, hits)
+    state.results.update(
+        find_query="тест",
+        find_hits=[
+            {"rel_path": h.rel_path, "title": h.title, "snippet": h.snippet}
+            for h in hits
+        ],
+    )
+    state.data["find_entered_at"] = 1
+    state.current_state = FindCommandState.waiting_for_input.state
+    token = state.results["find_token"]
+    message = FakeMessage()
+    message.message_id = 1
+    await menu.handle_menu_callback(
+        FakeCallback("menu:reminders", message), FakeBot(), state
+    )
+    assert state.current_state is None and "find_entered_at" not in state.data
+    await find_handler.handle_find_page(
+        FakeCallback(f"find:page:{token}:1", message), state
+    )
+    bot = FakeBot()
+    await find_handler.handle_find_open(
+        FakeCallback(f"find:open:{token}:0", message), state, bot
+    )
+    assert edits and len(bot.sent) == 1
+
+
+async def test_report_tasks_failed_render_cleans_placeholder(monkeypatch, tmp_path):
+    from d_brain.bot.handlers import tasks
+
+    session = dashboard.DashboardSession(chat_id=987655)
+    monkeypatch.setattr(tasks, "get_dashboard_session", lambda *a, **k: session)
+    monkeypatch.setattr(
+        tasks, "get_settings",
+        lambda: SimpleNamespace(todoist_api_key="", vault_path=tmp_path),
+    )
+    deleted = []
+
+    async def send(*args):
+        return SimpleNamespace(message_id=7)
+
+    async def delete(chat_id, message_id):
+        deleted.append((chat_id, message_id))
+
+    async def fail(*args, **kwargs):
+        raise OSError("render failed")
+
+    monkeypatch.setattr(tasks, "render_dashboard", fail)
+    bot = SimpleNamespace(send_message=send, delete_message=delete)
+    with pytest.raises(OSError):
+        await tasks.show_tasks(bot, session.chat_id, None)
+    assert deleted == [(session.chat_id, 7)] and not session.task_busy
+
+
+async def test_report_tasks_stale_during_send_removes_placeholder(monkeypatch):
+    import asyncio
+
+    from d_brain.bot.handlers import tasks
+
+    session = dashboard.DashboardSession(chat_id=987656)
+    monkeypatch.setattr(tasks, "get_dashboard_session", lambda *a, **k: session)
+    started, release = asyncio.Event(), asyncio.Event()
+    deleted = []
+
+    async def send(*args):
+        started.set()
+        await release.wait()
+        return SimpleNamespace(message_id=7)
+
+    async def delete(chat_id, message_id):
+        deleted.append((chat_id, message_id))
+
+    bot = SimpleNamespace(send_message=send, delete_message=delete)
+    pending = asyncio.create_task(tasks.show_tasks(bot, session.chat_id, None))
+    await started.wait()
+    session.current_screen = "home"
+    release.set()
+    await pending
+    assert deleted == [(session.chat_id, 7)] and not session.task_busy
+
+
+async def test_last_search_survives_cancelled_inputs_until_next_search(
+    vault, monkeypatch
+):
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    from d_brain.bot.handlers import reminders
+    from d_brain.bot.states import ReminderTimeState
+
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=7, user_id=7))
+    _stub(monkeypatch, vault, HITS)
+    message = FakeMessage()
+    await find_handler.process_find_request(message, "поиск", state)
+    button = message.answers[-1][1]["reply_markup"].inline_keyboard[0][0]
+    query = FakeCallback(button.callback_data, message)
+    bot = FakeBot()
+    await find_handler.start_find_flow(message, state)
+    await find_handler.handle_find_input(FakeMessage("-"), state)
+    await state.set_state(ReminderTimeState.waiting_for_input)
+    await state.update_data(reminder_entered_at=time.time())
+    await reminders.handle_reminder_time_input(FakeMessage("-"), state)
+    await find_handler.handle_find_open(query, state, bot)
+    assert len(bot.sent) == 1
+    _stub(monkeypatch, vault, [])
+    await find_handler.process_find_request(message, "пусто", state)
+    await find_handler.handle_find_open(query, state, bot)
+    assert len(bot.sent) == 1 and query.answer_calls[-1][1]

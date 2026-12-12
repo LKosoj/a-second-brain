@@ -107,7 +107,8 @@ async def handle_reminder_text(message: Message) -> None:
         try:
             await answer_text(
                 message,
-                "Не удалось сохранить напоминание, подробности в логе.",
+                "Не удалось подтвердить сохранение. Проверьте /reminders "
+                "и при необходимости попробуйте снова.",
                 parse_mode=None,
             )
         except Exception:
@@ -171,7 +172,17 @@ async def cancel_reminder_wait(query: CallbackQuery, state: FSMContext) -> None:
 
 async def apply_reminder_time(message: Message, text: str, state: FSMContext) -> None:
     data = await state.get_data()
-    pending = await _pending_for_chat(message.chat.id)
+    try:
+        pending = await _pending_for_chat(message.chat.id)
+    except Exception:
+        logger.exception("Failed to read reminder for time change")
+        await state.clear()
+        await answer_text(
+            message,
+            "Не удалось открыть напоминание. Попробуйте снова через /reminders.",
+            parse_mode=None,
+        )
+        return
     record = next((r for r in pending if r.id == data.get("reminder_id")), None)
     if record is None or _fingerprint(record) != data.get("reminder_fingerprint"):
         await state.clear()
@@ -187,22 +198,33 @@ async def apply_reminder_time(message: Message, text: str, state: FSMContext) ->
             message, "Не понял время. Например: завтра в 9:30", parse_mode=None
         )
         return
-    updated = await asyncio.to_thread(
-        change_reminder,
-        get_settings().vault_path,
-        record.id,
-        message.chat.id,
-        record.due_at,
-        parsed.due_at,
-    )
+    try:
+        updated = await asyncio.to_thread(
+            change_reminder,
+            get_settings().vault_path,
+            record.id,
+            message.chat.id,
+            record.due_at,
+            parsed.due_at,
+        )
+    except Exception:
+        logger.exception("Failed to change reminder time")
+        await state.clear()
+        await answer_text(
+            message,
+            "Не удалось подтвердить изменение. Проверьте /reminders "
+            "и при необходимости попробуйте снова.",
+            parse_mode=None,
+        )
+        return
     await state.clear()
     if updated is None:
         await answer_text(message, _STALE, parse_mode=None)
         return
     if "reminder_list_page" in data:
-        pending = await _pending_for_chat(message.chat.id)
-        list_text, keyboard = _render_list(pending, data["reminder_list_page"])
         try:
+            pending = await _pending_for_chat(message.chat.id)
+            list_text, keyboard = _render_list(pending, data["reminder_list_page"])
             await cast(Bot, message.bot).edit_message_text(
                 chat_id=message.chat.id,
                 message_id=data["reminder_list_message_id"],
@@ -212,7 +234,9 @@ async def apply_reminder_time(message: Message, text: str, state: FSMContext) ->
             )
         except Exception:
             logger.exception("Failed to redraw reminders list")
-        await answer_text(message, "Время напоминания изменено", parse_mode=None)
+        await answer_text(
+            message, format_reminder_confirmation(updated), parse_mode=None
+        )
         return
     await answer_text(
         message,
@@ -269,21 +293,30 @@ def _render_list(
         preview = record.text.replace("\n", " ").replace("![", "! [")
         if len(preview) > 300:
             preview = preview[:299] + "…"
-        lines.append(f"{index}. {to_owner(record.due_at):%d.%m.%Y %H:%M}: {preview}")
+        due = to_owner(record.due_at)
+        days = (due.date() - now.date()).days
+        weekdays = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+        relative = (
+            "сегодня, "
+            if days == 0
+            else "завтра, "
+            if days == 1
+            else f"{weekdays[due.weekday()]}, "
+            if 1 < days < 7
+            else ""
+        )
+        lines.append(f"{index}. {relative}{due:%d.%m.%Y %H:%M}: {preview}")
         fingerprint = _fingerprint(record)
         target = postponed_due_at(record.due_at, now)
         postpone_fingerprint = _fingerprint(record, target)
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"✖ Отменить {index}",
+                    text=f"✖ {index}",
                     callback_data=f"rem:c:{record.id}:{fingerprint}:{page}",
                 ),
                 InlineKeyboardButton(
-                    text=(
-                        f"⏩ {'На завтра' if record.due_at <= now else '+1 день'} "
-                        f"{target:%d.%m.%Y} ({index})"
-                    ),
+                    text=f"{'Завтра' if record.due_at <= now else '+1 день'} {index}",
                     callback_data=f"rem:p:{record.id}:{postpone_fingerprint}:{page}",
                 ),
                 InlineKeyboardButton(
@@ -326,7 +359,7 @@ async def handle_reminders_list(message: Message) -> None:
         try:
             await answer_text(
                 message,
-                "Не удалось прочитать напоминания, подробности в логе.",
+                "Не удалось открыть напоминания. Попробуйте /reminders ещё раз.",
                 parse_mode=None,
             )
         except Exception:
@@ -348,7 +381,14 @@ async def handle_reminder_action(
         and parts[2].isdigit()
         and query.message is not None
     ):
-        pending = await _pending_for_chat(query.message.chat.id)
+        try:
+            pending = await _pending_for_chat(query.message.chat.id)
+        except Exception:
+            logger.exception("Failed to read reminders page")
+            await query.answer(
+                "Не удалось открыть список. Попробуйте /reminders ещё раз."
+            )
+            return
         page = int(parts[2])
         if page >= (len(pending) + _MAX_LISTED - 1) // _MAX_LISTED:
             await query.answer(_STALE)
@@ -464,15 +504,15 @@ async def handle_reminder_action(
             if changed
             else _STALE
         )
-        pending = await _pending_for_chat(chat.id)
     except Exception:
         logger.exception("Failed to apply reminder action %s", action)
-        await query.answer("Не удалось выполнить действие, подробности в логе.")
+        await query.answer("Не удалось подтвердить действие. Проверьте /reminders.")
         return
 
     await query.answer(result)
     # The action is already done; a failed redraw is only worth a log line.
     try:
+        pending = await _pending_for_chat(chat.id)
         text, keyboard = _render_list(pending, page)
         await edit_text(query.message, text, parse_mode=None, reply_markup=keyboard)  # type: ignore[arg-type]
     except Exception:

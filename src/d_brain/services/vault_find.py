@@ -329,15 +329,13 @@ def _search_qmd_hits(
         rel_path = service.uri_to_rel_path(uri)
         if rel_path is None:
             continue
-        if resolve_findable_file(vault_path, rel_path) is None:
-            # qmd normalizes names in its URIs (``Заметка #1.md`` ->
-            # ``Заметка-1.md``): look for the real file behind the name.
-            parts = service.split_uri(uri)
-            real = names.lookup(*parts) if parts is not None else None
-            if real is None or resolve_findable_file(vault_path, real) is None:
-                logger.debug("Skipping unusable /find hit: %s", rel_path)
-                continue
-            rel_path = real
+        # A normalized URI can also coincide with a different real filename.
+        parts = service.split_uri(uri)
+        if parts is not None and qmd_handelize(parts[1]) == parts[1]:
+            rel_path = names.lookup(*parts)
+        if rel_path is None or resolve_findable_file(vault_path, rel_path) is None:
+            logger.debug("Skipping unusable /find hit: %s", rel_path)
+            continue
         if rel_path in seen:
             continue
         seen.add(rel_path)

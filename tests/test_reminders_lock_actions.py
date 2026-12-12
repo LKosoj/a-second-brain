@@ -247,8 +247,8 @@ def test_postpone_button_matches_actual_date(tmp_path, monkeypatch):
     )
     _, keyboard = handler._render_list([future, overdue])
     assert keyboard is not None
-    assert "На завтра 01.01.2027" in keyboard.inline_keyboard[0][1].text
-    assert "+1 день 02.01.2027" in keyboard.inline_keyboard[1][1].text
+    assert "Завтра" in keyboard.inline_keyboard[0][1].text
+    assert "+1 день" in keyboard.inline_keyboard[1][1].text
     assert postpone_reminder(tmp_path, future.id, now=now).due_at == datetime(
         2027, 1, 2, 2, tzinfo=now.tzinfo
     )

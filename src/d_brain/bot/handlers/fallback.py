@@ -22,20 +22,26 @@ router = Router(name="fallback")
 logger = logging.getLogger(__name__)
 
 
-def _video_entry(message: Message) -> str:
+def video_metadata(message: Message) -> str:
     video = message.video
     assert video is not None
-    caption, _ = scrub_secrets(message.caption or "")
     size_mb = (video.file_size or 0) / (1024 * 1024)
-    meta = (
+    return (
         f"Видео: {video.duration} с, {video.file_name or 'без имени'}, "
         f"{size_mb:.1f} МБ. Файл не сохранён."
     )
+
+
+def _video_entry(message: Message) -> str:
+    caption, _ = scrub_secrets(message.caption or "")
+    meta = video_metadata(message)
     return f"{caption}\n\n{meta}" if caption else meta
 
 
-def _location_entry(message: Message) -> str:
+def location_entry(message: Message) -> str:
     location = message.location
+    if location is None and message.venue is not None:
+        location = message.venue.location
     assert location is not None
     lat, lon = location.latitude, location.longitude
     lines = [
@@ -47,7 +53,7 @@ def _location_entry(message: Message) -> str:
     return "\n".join(lines)
 
 
-def _contact_entry(message: Message) -> str:
+def contact_entry(message: Message) -> str:
     contact = message.contact
     assert contact is not None
     name = " ".join(part for part in (contact.first_name, contact.last_name) if part)
@@ -55,6 +61,25 @@ def _contact_entry(message: Message) -> str:
     if contact.user_id:
         lines.append(f"Telegram ID: {contact.user_id}")
     return "\n".join(lines)
+
+
+def capture_confirmation(message: Message) -> str:
+    contact = getattr(message, "contact", None)
+    if contact is not None:
+        name = " ".join(
+            part for part in (contact.first_name, contact.last_name) if part
+        )
+        digits = "".join(char for char in contact.phone_number if char.isdigit())
+        masked = "*" * max(1, len(digits) - 4)
+        if len(digits) > 4:
+            masked += digits[-4:]
+        return f"✓ Сохранён контакт: {name}, {masked}"
+    if getattr(message, "video", None) is not None:
+        caption = (
+            "подпись и сведения о видео" if message.caption else "сведения о видео"
+        )
+        return f"✓ Сохранены {caption}. Файл видео не сохранён."
+    return "✓ Сохранено"
 
 
 async def _save_entry(message: Message, kind: str, text: str) -> None:
@@ -96,7 +121,7 @@ async def _save_entry(message: Message, kind: str, text: str) -> None:
 
     # Separate from the save above: a failed confirmation is not a lost entry.
     try:
-        await answer_text(message, "✓ Сохранено", parse_mode=None)
+        await answer_text(message, capture_confirmation(message), parse_mode=None)
     except Exception:
         logger.exception("Failed to deliver %s confirmation", kind)
 
@@ -107,15 +132,15 @@ async def handle_video(message: Message) -> None:
     await _save_entry(message, "video", _video_entry(message))
 
 
-@router.message(lambda m: m.location is not None)
+@router.message(lambda m: m.location is not None or m.venue is not None)
 async def handle_location(message: Message) -> None:
     """Keep coordinates (and the venue, which also carries a location)."""
-    await _save_entry(message, "location", _location_entry(message))
+    await _save_entry(message, "location", location_entry(message))
 
 
 @router.message(lambda m: m.contact is not None)
 async def handle_contact(message: Message) -> None:
-    await _save_entry(message, "contact", _contact_entry(message))
+    await _save_entry(message, "contact", contact_entry(message))
 
 
 @router.message()

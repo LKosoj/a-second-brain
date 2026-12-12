@@ -2398,9 +2398,14 @@ class CliProcessor:
         raw_entries = parse_daily_entry_statuses(content)
         digests = daily_entry_digests(content)
         claimed: list[tuple[str, str, str]] = []
-        for raw_index in sorted(
-            self._match_capture_entries_to_raw(entries, raw_entries).values()
-        ):
+        matches = self._match_capture_entries_to_raw(entries, raw_entries)
+        for position, raw_index in sorted(matches.items(), key=lambda item: item[1]):
+            entry = entries[position]
+            if (
+                isinstance(entry, dict)
+                and entry.get("skip_reason") == "missing_task_content"
+            ):
+                continue
             raw = raw_entries[raw_index]
             if raw.entry_type == "d-brain" or "voice_unrecognized" in raw.statuses:
                 continue
@@ -4947,12 +4952,21 @@ vault answer artifacts, such as matplotlib charts, is allowed.
             payload = fallback_payload
 
         issues = self._normalize_audit_issues(payload)
-        taskable_issues = [issue for issue in issues if issue["due"]]
+        taskable_issues = []
+        for issue in issues:
+            due = self._absolute_todoist_due(issue["due"], day)
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?", due):
+                continue
+            try:
+                datetime.fromisoformat(due)
+            except ValueError:
+                continue
+            taskable_issues.append(issue)
         new_issues = self._filter_new_audit_issues(cycle_name, taskable_issues)
         task_candidates = [
             {
                 "content": issue["action"],
-                "priority": {"high": 4, "medium": 3, "low": 2}[issue["severity"]],
+                "priority": {"high": 1, "medium": 2, "low": 3}[issue["severity"]],
                 "due_hint": self._absolute_todoist_due(issue["due"], day),
                 "project_hint": issue["project_hint"] or "Inbox",
             }
@@ -5211,45 +5225,49 @@ vault answer artifacts, such as matplotlib charts, is allowed.
         # An empty retry file returns before `_create_todoist_tasks` resets it,
         # so the previous cycle's leftovers would leak into this report.
         self._todoist_unconfirmed = []
+        queued = self._load_pending_todoist_tasks()
+        previous_pending = (previous_daily or {}).get("execute_data", {}).get(
+            "tasks_pending", []
+        )
+        previous_ids = {task_identity(task) for task in previous_pending}
+        retry_later: dict[str, Any] = {"execute_data": {"tasks_pending": [
+            task for task in queued if task_identity(task) not in previous_ids
+        ]}}
         try:
-            queued = self._load_pending_todoist_tasks() if previous_daily else []
             created = self._retry_pending_todoist_tasks()
+            delivery = {
+                "retried_pending": queued,
+                "tasks_created": created,
+                "tasks_unconfirmed": list(self._todoist_unconfirmed),
+            }
             if previous_daily:
-                self._settle_retries(
-                    previous_daily,
-                    {
-                        "retried_pending": queued,
-                        "tasks_created": created,
-                        "tasks_unconfirmed": self._todoist_unconfirmed,
-                    },
-                )
-            self._carried_unconfirmed_tasks = list(self._todoist_unconfirmed)
+                self._settle_retries(previous_daily, delivery)
+            self._settle_retries(retry_later, delivery)
         except Exception:
             logger.warning("Todoist pending-task retry failed", exc_info=True)
+        queued = self._load_pending_todoist_tasks()
+        carried = list(retry_later["execute_data"].get("tasks_unconfirmed", []))
+        self._carried_unconfirmed_tasks = list(carried)
         try:
-            queued = self._load_pending_todoist_tasks() if previous_daily else []
             daily_result = self.process_daily(today, mode=SCHEDULED_MODE)
-            if previous_daily and queued:
-                # An independently created task can have the same title as a
-                # pending one. Only a completed retry removes it from the queue.
-                remaining = {
-                    task_identity(task) for task in self._load_pending_todoist_tasks()
-                }
-                delivered = [
-                    task for task in queued if task_identity(task) not in remaining
-                ]
-                self._settle_retries(
-                    previous_daily,
-                    {
-                        **daily_result.get("execute_data", {}),
-                        "retried_pending": delivered,
-                    },
-                )
         finally:
-            # An empty or failed day never reaches the capture reconciliation
-            # that reports these, so the cycle result carries the rest.
-            retry_unconfirmed = self._carried_unconfirmed_tasks
+            if not self._carried_unconfirmed_tasks and carried:
+                retry_later["execute_data"]["tasks_unconfirmed"] = []
             self._carried_unconfirmed_tasks = []
+        if queued:
+            remaining = {
+                task_identity(task) for task in self._load_pending_todoist_tasks()
+            }
+            delivered = [
+                task for task in queued if task_identity(task) not in remaining
+            ]
+            delivery = {
+                **daily_result.get("execute_data", {}),
+                "retried_pending": delivered,
+            }
+            if previous_daily:
+                self._settle_retries(previous_daily, delivery)
+            self._settle_retries(retry_later, delivery)
         # An empty error string must stay an error, not look like success.
         daily_error = str(daily_result.get("error") or "").strip() or "unknown error"
         if "error" in daily_result:
@@ -5360,7 +5378,9 @@ vault answer artifacts, such as matplotlib charts, is allowed.
             if previous_daily:
                 self._settle_retries(previous_daily, audit)
             self._settle_retries(daily_result, audit)
+            self._settle_retries(retry_later, audit)
 
+        retry_data = retry_later["execute_data"]
         combined_report = self._combine_reports(*reports)
         task_candidates = [
             task
@@ -5386,7 +5406,9 @@ vault answer artifacts, such as matplotlib charts, is allowed.
             "audits": audits,
             "audit_task_candidates": task_candidates,
             "audit_tasks_created": tasks_created,
-            "retry_tasks_unconfirmed": retry_unconfirmed,
+            "retry_tasks_created": retry_data.get("tasks_created", []),
+            "retry_tasks_pending": self._load_pending_todoist_tasks(),
+            "retry_tasks_unconfirmed": retry_data.get("tasks_unconfirmed", []),
             "audit_tasks_unconfirmed": [
                 task
                 for audit in audits

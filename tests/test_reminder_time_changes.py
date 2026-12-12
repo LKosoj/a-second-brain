@@ -310,7 +310,7 @@ async def test_second_page_navigation_and_change_time(tmp_path, monkeypatch):
     await handler.apply_reminder_time(msg, "5 марта 2028 года в 15:00", state)
     assert list_pending(tmp_path)[-1].due_at == datetime(2028, 3, 5, 12, tzinfo=UTC)
     assert "Страница 2/2" in edits[-1][0]
-    assert replies[-1] == "Время напоминания изменено"
+    assert "дело 5" in replies[-1] and "05.03.2028" in replies[-1]
 
 
 @pytest.mark.asyncio
@@ -367,3 +367,102 @@ def test_confirmation_relative_days_at_year_boundary(tmp_path, monkeypatch):
         )
         text = handler.format_reminder_confirmation(record)
         assert expected in text and "12:00" in text and "текст" in text
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("завтра, в 18:30,", datetime(2026, 3, 2, 18, 30, tzinfo=UTC)),
+        ("через 1 час 30 минут", NOW + timedelta(hours=1, minutes=30)),
+        ("завтра в 9 вечера", datetime(2026, 3, 2, 21, tzinfo=UTC)),
+        ("завтра в 9 часов вечера", datetime(2026, 3, 2, 21, tzinfo=UTC)),
+        ("в 18:00 послезавтра", datetime(2026, 3, 3, 18, tzinfo=UTC)),
+        ("14 декабря 2026 г. в 11:00", datetime(2026, 12, 14, 11, tzinfo=UTC)),
+    ],
+)
+def test_requested_time_phrases(expression, expected):
+    assert parse_reminder(f"напомни {expression} позвонить", NOW) == Reminder(
+        expected, "позвонить"
+    )
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "завтра, в 25:00", "завтра вечером", "через 1 час 90 минут",
+        "завтра в 7 дня", "завтра в 7 ночи", "завтра в 7 часов ночи",
+    ],
+)
+def test_unrecognised_time_is_not_silently_saved(expression):
+    assert parse_reminder(f"напомни {expression} дело", NOW) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["read", "write"])
+async def test_time_change_failure_clears_wait(tmp_path, monkeypatch, failure):
+    record = add_reminder(
+        tmp_path, 1, Reminder(NOW + timedelta(days=1), "дело"), now=NOW
+    )
+    state = State(
+        {"reminder_id": record.id, "reminder_fingerprint": handler._fingerprint(record)}
+    )
+    message = SimpleNamespace(chat=SimpleNamespace(id=1), date=NOW)
+    replies = []
+
+    async def answer(message, text, **kwargs):
+        replies.append(text)
+
+    def fail(*args, **kwargs):
+        raise OSError("test failure")
+
+    monkeypatch.setattr(handler, "answer_text", answer)
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    monkeypatch.setattr(
+        handler, "list_pending" if failure == "read" else "change_reminder", fail
+    )
+    await handler.apply_reminder_time(message, "завтра в 10", state)
+    assert state.current is None
+    assert "/reminders" in replies[-1]
+    assert list_pending(tmp_path)[0].due_at == record.due_at
+
+
+def test_year_and_evening_are_not_partly_accepted():
+    assert parse_reminder("напомни 14 декабря 20267 г. в 11 дело", NOW) is None
+    assert parse_reminder("напомни в 9 вечера дело", NOW) is None
+
+
+@pytest.mark.asyncio
+async def test_saved_time_is_confirmed_when_list_redraw_fails(tmp_path, monkeypatch):
+    record = add_reminder(
+        tmp_path, 1, Reminder(NOW + timedelta(days=1), "дело"), now=NOW
+    )
+    state = State(
+        {
+            "reminder_id": record.id,
+            "reminder_fingerprint": handler._fingerprint(record),
+            "reminder_list_page": 0,
+            "reminder_list_message_id": 7,
+        }
+    )
+    replies = []
+
+    async def answer(message, text, **kwargs):
+        replies.append(text)
+
+    async def fail(**kwargs):
+        raise OSError("redraw")
+
+    monkeypatch.setattr(handler, "answer_text", answer)
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=1),
+        date=NOW,
+        bot=SimpleNamespace(edit_message_text=fail),
+    )
+    await handler.apply_reminder_time(message, "завтра в 10", state)
+    assert list_pending(tmp_path)[0].due_at.hour == 10
+    assert "дело" in replies[-1] and "10:00" in replies[-1]

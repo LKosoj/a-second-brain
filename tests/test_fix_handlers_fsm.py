@@ -157,7 +157,7 @@ async def test_album_flush_waits_for_slowest_photo_regardless_of_analysis_time(
     assert "### Фото 2" in content
     assert "### Фото 3" in content
 
-    assert replies == ["📷 ✓ Сохранено 3 фото"]
+    assert replies == ["📷 ✓ Сохранено 3 фото, подписей: 0"]
 
 
 async def test_flush_album_gives_up_waiting_after_max_wait_and_logs_a_warning(

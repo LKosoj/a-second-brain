@@ -1691,7 +1691,9 @@ def test_process_daily_scheduled_preserves_side_effect_order(tmp_path: Path) -> 
             f"{phase_name}:retry={retry_on_parse_error}:raw={persist_raw_output}"
         )
         if phase_name == "capture":
-            return {"entries": [{"classification": "task"}]}
+            return {
+                "entries": [{"classification": "task", "task_content": "Звонок"}]
+            }
         return {"tasks_created": [], "thoughts_saved": [], "crm_updated": []}
 
     processor._run_json_phase = run_json_phase  # type: ignore[method-assign]

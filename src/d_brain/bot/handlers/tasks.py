@@ -180,9 +180,14 @@ async def render_tasks(bot: Bot, session: DashboardSession) -> None:
     )
 
 
-async def show_tasks(bot: Bot, chat_id: int, message_id: int) -> None:
+async def show_tasks(
+    bot: Bot, chat_id: int, message_id: int | None, *,
+    query: CallbackQuery | None = None,
+) -> None:
     session = get_dashboard_session(chat_id)
     if session.task_busy:
+        if query is not None:
+            await query.answer("Подождите, список задач обновляется.")
         return
     session.task_busy = True
     session.current_screen = "tasks"
@@ -195,7 +200,20 @@ async def show_tasks(bot: Bot, chat_id: int, message_id: int) -> None:
             ]
         ]
     )
+    created_message = message_id is None
     try:
+        if query is not None:
+            await query.answer()
+        if message_id is None:
+            sent = await bot.send_message(chat_id, "Открываю…")
+            message_id = sent.message_id
+            if (
+                session.current_screen != "tasks"
+                or get_dashboard_session(chat_id) is not session
+            ):
+                with suppress(Exception):
+                    await bot.delete_message(chat_id, message_id)
+                return
         settings = get_settings()
         if not settings.todoist_api_key.strip():
             await render_dashboard(
@@ -224,6 +242,7 @@ async def show_tasks(bot: Bot, chat_id: int, message_id: int) -> None:
             keyboard=back,
             preferred_message_id=message_id,
         )
+        created_message = False
         client = TodoistTasks(settings.vault_path, settings.todoist_api_key)
         timezone, items = await asyncio.to_thread(client.today)
         if (
@@ -245,18 +264,28 @@ async def show_tasks(bot: Bot, chat_id: int, message_id: int) -> None:
             or get_dashboard_session(chat_id) is not session
         ):
             return
-        await render_dashboard(
-            bot,
-            chat_id=chat_id,
-            session=session,
-            text="Не удалось загрузить задачи из Todoist. Попробуйте обновить список.",
-            keyboard=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="Обновить", callback_data="menu:tasks")],
-                    *back.inline_keyboard,
-                ]
-            ),
-        )
+        try:
+            await render_dashboard(
+                bot,
+                chat_id=chat_id,
+                session=session,
+                text=("Не удалось загрузить задачи из Todoist. "
+                      "Попробуйте обновить список."),
+                preferred_message_id=message_id,
+                keyboard=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(
+                            text="Обновить", callback_data="menu:tasks"
+                        )],
+                        *back.inline_keyboard,
+                    ]
+                ),
+            )
+        except Exception:
+            if created_message and message_id is not None:
+                with suppress(Exception):
+                    await bot.delete_message(chat_id, message_id)
+            raise
     finally:
         session.task_busy = False
 

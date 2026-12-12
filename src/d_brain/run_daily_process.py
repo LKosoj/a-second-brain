@@ -30,6 +30,7 @@ from d_brain.services.processor import (
 )
 from d_brain.services.reflection_digest import ReflectionDigestService
 from d_brain.services.telegram_delivery import send_telegram_text_sync
+from d_brain.services.todoist_tasks import task_identity
 from d_brain.services.transcription import DeepgramTranscriber
 from d_brain.services.voice_retry import retry_unrecognized_voice
 
@@ -229,11 +230,40 @@ def _build_scheduled_digest(
     if disabled_notice:
         lines.append(disabled_notice)
     tasks_pending = _dict_list(execute_payload, "tasks_pending")
+    retry_pending = _dict_list(result, "retry_tasks_pending")
+    retry_created = _dict_list(result, "retry_tasks_created")
+    missing_tasks = int(execute_payload.get("missing_task_content") or 0)
+    if retry_created:
+        lines.append(f"Повторно отправлено в Todoist: **{len(retry_created)}**")
+        lines.extend(
+            _render_list_preview(
+                [str(task.get("content") or "") for task in retry_created]
+            )
+        )
+    previous = result.get("previous_daily")
+    previous_data = (
+        previous.get("execute_data", {}) if isinstance(previous, dict) else {}
+    )
+    previous_pending = _dict_list(previous_data, "tasks_pending")
+    previous_ids = {task_identity(task) for task in previous_pending}
+    pending_by_id = {
+        task_identity(task): task for task in [*retry_pending, *tasks_pending]
+    }
+    tasks_pending = [
+        task for key, task in pending_by_id.items() if key not in previous_ids
+    ]
     tasks_unconfirmed = [
         *_dict_list(execute_payload, "tasks_unconfirmed"),
         *[item for key in ("retry_tasks_unconfirmed", "audit_tasks_unconfirmed")
           for item in result.get(key, []) if isinstance(item, dict)],
     ]
+    if missing_tasks or tasks_pending or tasks_unconfirmed:
+        lines.append("**Требуют внимания**")
+    if missing_tasks:
+        lines.append(
+            f"⚠️ Не удалось определить текст задачи в записях: **{missing_tasks}**. "
+            "Они остались для повторной обработки."
+        )
     if tasks_pending:
         lines.append(
             f"⚠️ Не отправлено в Todoist (ждёт повтора): **{len(tasks_pending)}**"
@@ -255,7 +285,6 @@ def _build_scheduled_digest(
                 lines.append(f"⚠️ {label}: ошибка (`{cycle_error}`)")
     if len(lines) > 2:
         lines.append("")
-    previous = result.get("previous_daily")
     if isinstance(previous, dict):
         previous_error = result.get("previous_daily_error")
         if previous_error:
@@ -268,6 +297,12 @@ def _build_scheduled_digest(
                 f"отложено {counts.get('deferred', 0)}"
             )
         previous_execute = previous.get("execute_data", {})
+        previous_missing = int(previous_execute.get("missing_task_content") or 0)
+        if previous_missing:
+            lines.append(
+                "Вчера — требуют внимания: записей с пустой задачей: "
+                f"{previous_missing}"
+            )
         for key, label in (
             ("tasks_created", "Созданы задачи"),
             ("tasks_pending", "Ждут повтора"),
@@ -295,10 +330,13 @@ def _build_scheduled_digest(
     elif daily_empty:
         lines.append(f"{day_label} новых записей не было.")
     else:
-        lines.append("Ежедневная обработка завершена.")
-        prefix = "" if counts else f"Записей обработано: **{processed_entries}** | "
+        if not counts:
+            lines.append("Ежедневная обработка завершена.")
+        prefix = "Создано задач" if counts else (
+            f"Записей обработано: **{processed_entries}** | создано задач"
+        )
         lines.append(
-            f"{prefix}создано задач: **{len(tasks_created)}** | "
+            f"{prefix}: **{len(tasks_created)}** | "
             f"мыслей: **{len(thoughts_saved)}** | CRM: **{len(crm_updated)}**"
         )
 
@@ -307,6 +345,9 @@ def _build_scheduled_digest(
         and not previous
         and not tasks_created
         and not tasks_pending
+        and not retry_pending
+        and not retry_created
+        and not missing_tasks
         and not tasks_unconfirmed
         and not thoughts_saved
         and not crm_updated

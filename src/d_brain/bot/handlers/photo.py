@@ -110,7 +110,8 @@ def _build_photo_daily_content(
 def _build_album_daily_content(items: list[PhotoEntry]) -> str:
     """Build one grouped daily entry for a Telegram photo album."""
     parts: list[str] = []
-    group_caption = next((item.caption.strip() for item in items if item.caption), "")
+    captions = {(item.caption or "").strip() for item in items} - {""}
+    group_caption = next(iter(captions)) if len(captions) == 1 else ""
     if group_caption:
         parts.append(group_caption)
 
@@ -121,7 +122,7 @@ def _build_album_daily_content(items: list[PhotoEntry]) -> str:
         parts.append(
             _build_photo_daily_content(
                 item.relative_path,
-                None,
+                item.caption if len(captions) > 1 else None,
                 item.analysis,
                 item.source,
                 item.content_language,
@@ -346,7 +347,12 @@ async def _flush_album(
                 items[0].timestamp,
                 entry_type,
             )
-            reply = f"📷 ✓ Сохранено {len(items)} фото"
+            captions = [(item.caption or "").strip() for item in items]
+            nonempty_captions = [caption for caption in captions if caption]
+            caption_count = (
+                1 if len(set(nonempty_captions)) == 1 else len(nonempty_captions)
+            )
+            reply = f"📷 ✓ Сохранено {len(items)} фото, подписей: {caption_count}"
             link_summaries = [
                 summary
                 for item in items

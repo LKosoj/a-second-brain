@@ -607,7 +607,9 @@ async def test_video_is_saved_to_daily_with_metadata(
     assert "демо" in daily
     assert "clip.mp4" in daily
     assert "12 с" in daily
-    assert answers == ["✓ Сохранено"]
+    assert answers == [
+        "✓ Сохранены подпись и сведения о видео. Файл видео не сохранён."
+    ]
     assert '"type": "video"' in _session_lines(tmp_path)
 
 
@@ -672,7 +674,7 @@ async def test_contact_is_saved_to_daily(monkeypatch, tmp_path: Path) -> None:
     assert "Анна Примерова" in daily
     assert "+70000000000" in daily
     assert "555" in daily
-    assert answers == ["✓ Сохранено"]
+    assert answers == ["✓ Сохранён контакт: Анна Примерова, *******0000"]
 
 
 async def test_unsupported_message_type_gets_explicit_reply(monkeypatch) -> None:
@@ -949,3 +951,103 @@ async def test_forward_session_failure_still_confirms_save(
     await forward_handler.handle_forward(message)
     assert "пересланное" in _daily_text(tmp_path)
     assert len(answers) == 1 and answers[0].startswith("✓ Сохранено")
+
+
+@pytest.mark.parametrize("scenario", ["opened", "replaced", "unchanged"])
+async def test_voice_only_answers_the_original_search(
+    monkeypatch, tmp_path: Path, scenario: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    from d_brain.bot.handlers import find
+
+    _patch_voice(monkeypatch, tmp_path, "обычная запись")
+    message = _voice_message(voice=_VOICE)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=7, user_id=7))
+    search = AsyncMock()
+    monkeypatch.setattr(voice_handler, "process_find_request", search)
+    monkeypatch.setattr(find, "answer_text", AsyncMock())
+    if scenario != "opened":
+        await find.start_find_flow(message, state)
+
+    async def transcribe(settings, audio):
+        if scenario != "unchanged":
+            await state.clear()
+            await find.start_find_flow(message, state)
+        return "обычная запись"
+
+    monkeypatch.setattr(voice_handler, "transcribe_audio", transcribe)
+    await voice_handler.handle_voice(message, _FakeBot(), state)
+    if scenario == "unchanged":
+        search.assert_awaited_once_with(message, "обычная запись", state)
+        assert await state.get_state() is None
+        assert not _daily_text(tmp_path)
+    else:
+        search.assert_not_awaited()
+        assert await state.get_state() == find.FindCommandState.waiting_for_input.state
+        assert _daily_text(tmp_path).count("обычная запись") == 1
+
+
+async def test_forward_contact_keeps_details_and_masks_confirmation(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from aiogram.types import Contact
+
+    answers = []
+
+    async def answer(message, text, **kwargs):
+        answers.append(text)
+
+    monkeypatch.setattr(forward_handler, "get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr(forward_handler, "answer_text", answer)
+    message = _real_message(
+        contact=Contact(phone_number="123456789", first_name="Анна")
+    )
+    message = message.model_copy(update={
+        "forward_origin": SimpleNamespace(
+            sender_user=SimpleNamespace(full_name="Автор")
+        )
+    })
+    await forward_handler.handle_forward(message)
+    assert "Анна" in _daily_text(tmp_path)
+    assert "123456789" in _daily_text(tmp_path)
+    assert "Автор" in _daily_text(tmp_path)
+    assert "6789" in answers[0] and "123456789" not in answers[0]
+
+
+@pytest.mark.parametrize("kind", ["location", "venue", "video"])
+async def test_forward_preserves_location_or_video_metadata(
+    monkeypatch, tmp_path: Path, kind: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from aiogram.types import Location, Venue, Video
+
+    answer = AsyncMock()
+    monkeypatch.setattr(forward_handler, "get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr(forward_handler, "answer_text", answer)
+    monkeypatch.setattr(forward_handler, "_refresh_qmd_in_background", AsyncMock())
+    if kind == "video":
+        video = Video(file_id="1", file_unique_id="a", width=10, height=10, duration=5)
+        message = _real_message(video=video, caption="Отчёт за неделю")
+    else:
+        point = Location(latitude=12.345, longitude=23.456)
+        venue = Venue(location=point, title="Парк", address="Улица 1")
+        message = _real_message(**{kind: venue if kind == "venue" else point})
+    message = message.model_copy(
+        update={"forward_origin": SimpleNamespace(sender_user_name="Автор")}
+    )
+    await forward_handler.handle_forward(message)
+    body = _daily_text(tmp_path)
+    assert "[forward from: Автор]" in body
+    if kind == "video":
+        assert body.count("Отчёт за неделю") == 1 and "Видео: 5 с" in body
+        assert "Файл видео не сохранён" in answer.await_args.args[1]
+    else:
+        assert "12.345000, 23.456000" in body and "openstreetmap.org" in body
+        if kind == "venue":
+            assert "Парк, Улица 1" in body

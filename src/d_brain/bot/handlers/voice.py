@@ -206,6 +206,9 @@ async def handle_voice(
         await answer_text(message, str(exc), parse_mode=None)
         return
 
+    initial_state = await state.get_state() if state is not None else None
+    initial_data = await state.get_data() if state is not None else None
+
     await message.chat.do(action="typing")
 
     settings = get_settings()
@@ -224,7 +227,10 @@ async def handle_voice(
             await _save_unrecognized(message, settings, storage, file_path, audio_bytes)
             return
 
-        if await _route_voice_to_wait_state(message, transcript, state):
+        if (initial_state is not None and state is not None
+            and await state.get_state() == initial_state
+            and await state.get_data() == initial_data
+            and await _route_voice_to_wait_state(message, transcript, state)):
             return
 
         if is_reply_to_bot(message):
@@ -243,7 +249,7 @@ async def handle_voice(
                 record = None
                 reminder_note = (
                     "\n\nНапоминание не создано: не удалось сохранить, "
-                    "подробности в логе"
+                    "попробуйте ещё раз"
                 )
             else:
                 if record is None:
@@ -337,6 +343,6 @@ async def handle_voice(
         logger.exception("Error processing voice message")
         await answer_text(
             message,
-            "Не удалось сохранить голосовое сообщение, подробности в логе.",
+            "Не удалось сохранить голосовое сообщение, попробуйте ещё раз.",
             parse_mode=None,
         )

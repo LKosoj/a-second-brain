@@ -194,6 +194,19 @@ class DailyWorkflow:
         # may be marked processed afterwards.
         execute_prompt = self._host._build_execute_prompt(day)
         self._host._exclude_changed_capture_entries(day, capture_data, snapshot)
+        entries = self._host._json_dict_list(capture_data, "entries")
+        missing_tasks = 0
+        for entry in entries:
+            if (
+                str(entry.get("classification")).strip() == "task"
+                and (not isinstance(entry.get("task_content"), str)
+                     or not entry["task_content"].strip())
+            ):
+                entry["classification"] = "skip"
+                entry["skip_reason"] = "missing_task_content"
+                missing_tasks += 1
+        if missing_tasks:
+            self._host._recompute_capture_stats(capture_data)
         claimed_entries = self._host._claim_capture_entries(
             day, capture_data, snapshot=snapshot
         )
@@ -205,13 +218,13 @@ class DailyWorkflow:
         )
         self._execute_data = execute_data
         self._host._reconcile_capture_todoist_tasks(capture_data, execute_data, day)
-        entries = self._host._json_dict_list(capture_data, "entries")
         pending = Counter(
             " ".join(str(task.get("content") or "").split()).casefold()
             for task in self._host._json_dict_list(execute_data, "tasks_pending")
         )
         deferred = sum(
-            entry.get("skip_reason") == "entry_changed_or_unrecognized"
+            entry.get("skip_reason")
+            in {"entry_changed_or_unrecognized", "missing_task_content"}
             for entry in entries
         )
         skipped = (
@@ -224,6 +237,8 @@ class DailyWorkflow:
                 deferred += 1
                 deferred_task_entries.append(content)
                 pending[content] -= 1
+        if missing_tasks:
+            execute_data["missing_task_content"] = missing_tasks
         execute_data["deferred_task_entries"] = deferred_task_entries
         execute_data["entry_counts"] = {
             "reviewed": len(entries),

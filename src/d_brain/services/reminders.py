@@ -53,11 +53,13 @@ _LEADING_FILLER_RE = re.compile(
     r"^(?:[,:]\s*|пожалуйста,?\s*|мне\b,?\s*)*", re.IGNORECASE
 )
 
-_RELATIVE_RE = re.compile(r"^через\s+(\d+)\s+(\w+)[,;:]?\s*", re.IGNORECASE)
+_RELATIVE_RE = re.compile(
+    r"^через\s+(\d+)\s+(\w+)(?:\s+(\d+)\s+минут[ауы]?\b)?[,;:]?\s*", re.IGNORECASE
+)
 
 _DAY_OFFSETS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
 _DAY_WORD_RE = re.compile(
-    r"^(сегодня|завтра|послезавтра)\b\s*"
+    r"^(сегодня|завтра|послезавтра)\b\s*,?\s*"
     r"(?:(?:в\s+|(?=\d{1,2}[:.]))(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*(?:в\s+\d|\d{1,2}[:.]))\s*",
     re.IGNORECASE,
 )
@@ -78,7 +80,7 @@ _MONTHS = {
 }
 _DATE_RE = re.compile(
     r"^(\d{1,2})\s+(" + "|".join(_MONTHS) + r")\b\s*"
-    r"(?:(\d{4})(?:\s+года?)?\b\s*)?(?!\s*(?:\d{4}\b|года?\b))"
+    r"(?:(\d{4})\b(?:\s+(?:года?\b|г\.))?\s*)?(?!\s*(?:\d{4,}\b|года?\b))"
     r"(?:(?:в\s+|(?=\d{1,2}[:.]))(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*(?:в\s+\d|\d{1,2}[:.]))\s*",
     re.IGNORECASE,
 )
@@ -159,12 +161,48 @@ def parse_reminder(text: str, now: datetime) -> Reminder | None:
     remainder = text.strip()[trigger_match.end() :]
     remainder = _LEADING_FILLER_RE.sub("", remainder, count=1)
 
+    clock_day = re.match(
+        r"^в\s+(\d{1,2})(?:[:.](\d{2}))?\s+(сегодня|завтра|послезавтра)\b\s*,?\s*",
+        remainder,
+        re.IGNORECASE,
+    )
+    if clock_day:
+        clock = clock_day.group(1)
+        if clock_day.group(2):
+            clock += f":{clock_day.group(2)}"
+        remainder = f"{clock_day.group(3)} в {clock} " + remainder[clock_day.end() :]
+
+    evening = re.match(
+        r"^(сегодня|завтра|послезавтра)\s*,?\s*в\s+(\d{1,2})(?:[:.](\d{2}))?"
+        r"\s+(?:час(?:а|ов)?\s+)?вечера\b\s*,?\s*",
+        remainder,
+        re.IGNORECASE,
+    )
+    if evening:
+        hour = int(evening.group(2))
+        if not 1 <= hour < 12:
+            return None
+        clock = f"{hour + 12}:{evening.group(3) or '00'}"
+        remainder = f"{evening.group(1)} в {clock} " + remainder[evening.end() :]
+
     for pattern, parser in _PARSERS:
         match = pattern.match(remainder)
         if match is None:
             continue
         result = parser(remainder, match, now)
-        if result is None or not result.text:
+        if result is not None:
+            result.text = result.text.lstrip(",;: ")
+        if (
+            result is None
+            or not result.text
+            or re.match(
+                r"^(?:в\s+\d|\d{1,2}[:.]|(?:и\s+)?\d+\s+минут[ауы]?\b|"
+                r"(?:час(?:а|ов)?\s+)?(?:утра|дня|вечера|ночи|утром|дн[её]м|"
+                r"вечером|ночью)\b)",
+                result.text,
+                re.IGNORECASE,
+            )
+        ):
             return None
         return result
 
@@ -184,6 +222,10 @@ def _parse_relative(
         delta = timedelta(days=amount)
     else:
         return None
+    if match.group(3):
+        if unit_word not in {"час", "часа", "часов"} or int(match.group(3)) >= 60:
+            return None
+        delta += timedelta(minutes=int(match.group(3)))
     return Reminder(due_at=now + delta, text=remainder[match.end() :].strip())
 
 

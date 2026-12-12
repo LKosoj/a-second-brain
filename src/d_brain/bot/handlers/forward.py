@@ -6,6 +6,12 @@ import logging
 from aiogram import Router
 from aiogram.types import Message
 
+from d_brain.bot.handlers.fallback import (
+    capture_confirmation,
+    contact_entry,
+    location_entry,
+    video_metadata,
+)
 from d_brain.bot.replies import answer_text
 from d_brain.clock import to_owner
 from d_brain.config import get_settings
@@ -65,14 +71,19 @@ async def handle_forward(message: Message) -> None:
         source_name = forward_source_name(message)
 
         raw_text = message.text or message.caption or ""
-        if raw_text.strip():
+        if getattr(message, "contact", None) is not None:
+            raw_content = contact_entry(message)
+        elif getattr(message, "location", None) or getattr(message, "venue", None):
+            raw_content = location_entry(message)
+        elif raw_text.strip():
             raw_content = raw_text
+        elif getattr(message, "video", None) is not None:
+            raw_content = video_metadata(message)
         else:
             media_kind = next(
                 (
                     kind
                     for kind, present in (
-                        ("video", message.video),
                         ("animation", message.animation),
                         ("video_note", message.video_note),
                         ("voice", message.voice),
@@ -112,7 +123,10 @@ async def handle_forward(message: Message) -> None:
                 summaries=[],
                 youtube_summaries=[],
             )
-        content, scrub_count = scrub_secrets(result.content)
+        enriched_content = result.content
+        if getattr(message, "video", None) is not None and raw_text.strip():
+            enriched_content += "\n\n" + video_metadata(message)
+        content, scrub_count = scrub_secrets(enriched_content)
         if scrub_count:
             logger.info(
                 "scrub_secrets: %d replacement(s) in %s",
@@ -146,7 +160,7 @@ async def handle_forward(message: Message) -> None:
         except Exception:
             logger.exception("Failed to log forward to session")
 
-        reply = f"✓ Сохранено (от {source_name})"
+        reply = f"{capture_confirmation(message)} (от {source_name})"
         try:
             link_summary_message = format_link_summary_message(
                 result.summaries,

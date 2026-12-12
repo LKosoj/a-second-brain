@@ -32,7 +32,7 @@ from d_brain.services.frontmatter import (
     patch_frontmatter_bytes,
     write_validated_vault_markdown,
 )
-from d_brain.services.localization import normalize_language
+from d_brain.services.localization import normalize_language, translate
 from d_brain.services.memory_entries import DailyEntryMemoryStore
 from d_brain.services.qmd import QmdService
 from d_brain.services.source_links import (
@@ -786,7 +786,35 @@ class VaultStorage:
                 continue
             if digest is not None and entry_block_digest(body) != digest:
                 continue
-            preview = " ".join(content[ref_match.end() : block.end].split())
+            if "![[" in body and (
+                block.entry_type == "photo"
+                or block.entry_type.startswith("forward from:")
+            ):
+                photo_count = body.count("![[")
+                captions = []
+                in_analysis = False
+                labels = {
+                    f"{translate(self.content_language, name)}:"
+                    for name in ("ai_description", "ocr")
+                }
+                for line in body.splitlines():
+                    line = line.strip()
+                    if line.startswith("### Фото "):
+                        in_analysis = False
+                        continue
+                    if line in labels:
+                        in_analysis = True
+                    if in_analysis or not line or line.startswith(
+                        ("![[", "### ", "<!--", ">")
+                    ):
+                        continue
+                    captions.append(line)
+                    break
+                preview = f"Фото: {photo_count}" if photo_count > 1 else "Фото"
+                if captions:
+                    preview += f" — {captions[0]}"
+            else:
+                preview = " ".join(content[ref_match.end() : block.end].split())
             if len(preview) > _PREVIEW_LIMIT:
                 preview = preview[: _PREVIEW_LIMIT - 1] + "…"
             return DailyEntrySummary(

@@ -11,6 +11,7 @@ import logging
 import re
 import secrets
 from contextlib import suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -200,6 +201,11 @@ def build_find_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _search_results(state: FSMContext) -> FSMContext:
+    """Keep the last search separate from temporary input waits for this user."""
+    return FSMContext(state.storage, replace(state.key, destiny="find_results"))
+
+
 async def process_find_request(
     message: Message, raw_query: str, state: FSMContext
 ) -> None:
@@ -231,7 +237,7 @@ async def process_find_request(
         return
 
     if not hits:
-        await state.update_data(find_results=[], find_token=secrets.token_hex(4))
+        await _search_results(state).clear()
         await answer_text(
             message, f"🤷 По запросу «{_safe_text(query)}» ничего не нашёл."
         )
@@ -239,7 +245,7 @@ async def process_find_request(
 
     rel_paths = [hit.rel_path for hit in hits]
     token = _results_token([*rel_paths, secrets.token_hex(8)])
-    await state.update_data(
+    await _search_results(state).update_data(
         find_results=rel_paths, find_token=token, find_query=query,
         find_hits=[
             {"rel_path": h.rel_path, "title": h.title, "snippet": h.snippet}
@@ -260,7 +266,7 @@ async def process_find_request(
 async def handle_find_page(query: CallbackQuery, state: FSMContext) -> None:
     """Show another page from the same search."""
     parts = (query.data or "").split(":", 3)
-    data = await state.get_data()
+    data = await _search_results(state).get_data()
     try:
         token, page = parts[2], int(parts[3])
         raw_hits = data["find_hits"]
@@ -306,7 +312,7 @@ async def handle_find_open(query: CallbackQuery, state: FSMContext, bot: Bot) ->
         )
         return
     _, _, token, raw_index = parts
-    data = await state.get_data()
+    data = await _search_results(state).get_data()
     rel_paths = data.get("find_results")
     try:
         index = int(raw_index)

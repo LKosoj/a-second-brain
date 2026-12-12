@@ -380,9 +380,10 @@ async def _handle_core_callback(ctx: _CallbackContext) -> bool:
         return True
 
     if data == "menu:reporttasks":
-        await ctx.query.answer()
-        sent = await ctx.bot.send_message(ctx.chat_id, "Открываю…")
-        await show_tasks(ctx.bot, ctx.chat_id, sent.message_id)
+        if ctx.session.task_busy:
+            await ctx.query.answer("Подождите, список задач обновляется.")
+            return True
+        await show_tasks(ctx.bot, ctx.chat_id, None, query=ctx.query)
         return True
 
     if data == "menu:tasks":
