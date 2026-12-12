@@ -563,7 +563,8 @@ def main() -> int:
     processor = CliProcessor.from_settings(settings)
     try:
         automatic_today = (
-            args.mode == SCHEDULED_MODE and not args.day and day == owner_now().date()
+            args.mode == SCHEDULED_MODE and not args.day
+            and hasattr(processor, "run_scheduled_cycle")
         )
         if automatic_today:
             result = processor.run_scheduled_cycle(day, catch_up=True)

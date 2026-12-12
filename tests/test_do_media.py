@@ -135,8 +135,9 @@ async def test_do_document_goes_to_document_pipeline_with_request(
     assert env.prompts == []
 
 
+@pytest.mark.parametrize("journal_failure", [False, True])
 async def test_document_request_skips_classification_and_runs(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, journal_failure
 ) -> None:
     monkeypatch.setattr(
         document_handler,
@@ -147,12 +148,15 @@ async def test_document_request_skips_classification_and_runs(
     monkeypatch.setattr(document_handler, "_execute_document_caption", execute)
     monkeypatch.setattr(document_handler, "edit_text", AsyncMock())
     monkeypatch.setattr(document_handler, "edit_rich_text", AsyncMock())
-    monkeypatch.setattr(
-        document_handler.VaultStorage, "append_to_daily", lambda *a, **k: None
-    )
+    from unittest.mock import Mock
+
+    daily = Mock()
+    monkeypatch.setattr(document_handler.VaultStorage, "append_to_daily", daily)
     monkeypatch.setattr(
         document_handler.SessionStore, "append", lambda *a, **k: None
     )
+    if journal_failure:
+        (tmp_path / ".sessions").write_text("not a directory")
     result = SimpleNamespace(
         daily_content="entry",
         extraction=SimpleNamespace(format="pdf", title="t", warnings=[]),
@@ -161,8 +165,9 @@ async def test_document_request_skips_classification_and_runs(
         note_path="n.md",
         daily_summary="",
     )
+    archive = Mock(return_value=result)
     service = SimpleNamespace(
-        archive_staged_document=lambda **kwargs: result,
+        archive_staged_document=archive,
         vault_path=tmp_path,
         content_language="ru",
     )
@@ -181,6 +186,8 @@ async def test_document_request_skips_classification_and_runs(
         request="Сделай выжимку",
     )
 
+    archive.assert_called_once()
+    daily.assert_called_once()
     execute.assert_awaited_once()
     assert execute.await_args.kwargs == {
         "intent": "action",
@@ -420,3 +427,162 @@ async def test_do_album_caption_command_is_removed(env) -> None:
                                relative_path='attachments/a.jpg')]
     await do_handler._run_album_request(_message(), entries)
     assert env.prompts[0].startswith('опиши\n\nImages:')
+
+
+async def test_photo_session_directory_failure_does_not_stop_daily(
+    monkeypatch, tmp_path
+) -> None:
+    (tmp_path / ".sessions").write_text("not a directory")
+    monkeypatch.setattr(
+        photo_handler, "get_settings",
+        lambda: SimpleNamespace(vault_path=tmp_path, content_language="ru"),
+    )
+    entry = SimpleNamespace(relative_path="photo.jpg")
+    monkeypatch.setattr(photo_handler, "_save_photo", AsyncMock(return_value=entry))
+    write = AsyncMock()
+    monkeypatch.setattr(photo_handler, "_append_photo_daily", write)
+
+    result = await photo_handler.save_single_photo(_message(), object())
+
+    assert result is entry
+    write.assert_awaited_once()
+
+
+async def test_document_retry_is_manual_and_one_shot(monkeypatch) -> None:
+    message = _message()
+    answer = AsyncMock()
+    monkeypatch.setattr(document_handler, "answer_text", answer)
+    process = AsyncMock(return_value=True)
+    monkeypatch.setattr(document_handler, "process_request", process)
+    await document_handler._offer_retry(message, "prompt", 42)
+    markup = answer.await_args.kwargs["reply_markup"]
+    data = markup.inline_keyboard[0][0].callback_data
+    callback = SimpleNamespace(
+        data=data, from_user=SimpleNamespace(id=42), message=message, answer=AsyncMock()
+    )
+
+    await document_handler.retry_document_action(callback)
+    await document_handler.retry_document_action(callback)
+
+    process.assert_awaited_once_with(message, "prompt", 42)
+    assert callback.answer.await_args.args == ("Кнопка устарела",)
+
+
+async def test_do_photo_continues_when_typing_fails(env) -> None:
+    message = _message(photo=[object()], caption="Разбери")
+    message.chat.do = AsyncMock(side_effect=RuntimeError("typing failed"))
+    await do_handler.handle_do_input(message, object(), _State())
+    assert len(env.prompts) == 1
+
+
+async def test_do_continues_when_menu_restore_fails(env, monkeypatch) -> None:
+    class MenuState(_State):
+        async def get_data(self):
+            return {"menu_message_id": 4}
+
+    monkeypatch.setattr(
+        do_handler, "render_home", AsyncMock(side_effect=RuntimeError("offline"))
+    )
+    await do_handler.handle_do_input(_message(text="Выполни"), object(), MenuState())
+    assert env.prompts == ["Выполни"]
+
+
+@pytest.mark.parametrize(
+    ("context_fails", "report", "expected"),
+    [
+        (True, {}, False),
+        (False, {"error": "Execution timed out"}, None),
+        (False, {"report": "Готово"}, True),
+    ],
+)
+async def test_request_distinguishes_not_started_from_unknown(
+    monkeypatch, tmp_path, context_fails, report, expected
+) -> None:
+    message = _message()
+    processor = SimpleNamespace(execute_prompt=lambda *args, **kwargs: report)
+    monkeypatch.setattr(
+        do_handler.CliProcessor, "from_settings", lambda *args, **kwargs: processor
+    )
+    monkeypatch.setattr(
+        do_handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    context = AsyncMock(side_effect=RuntimeError("context") if context_fails else None)
+    monkeypatch.setattr(do_handler, "reply_context", context)
+    monkeypatch.setattr(
+        do_handler, "answer_text", AsyncMock(side_effect=RuntimeError())
+    )
+    monkeypatch.setattr(do_handler, "answer_rich_text", AsyncMock())
+    monkeypatch.setattr(do_handler, "save_answer", lambda *args: None)
+
+    assert await do_handler.process_request(message, "request", 42) is expected
+
+
+async def test_document_retry_after_processor_setup_failure(monkeypatch, tmp_path):
+    message = _message(caption="Обработай")
+    message.message_id = 1
+    message.chat.type = "private"
+    settings = SimpleNamespace(vault_path=tmp_path)
+    monkeypatch.setattr(document_handler, "get_settings", lambda: settings)
+    monkeypatch.setattr(do_handler, "get_settings", lambda: settings)
+    processor = SimpleNamespace(execute_prompt=lambda *args, **kwargs: {"report": "ok"})
+    from unittest.mock import Mock
+
+    setup = Mock(side_effect=[ValueError("недопустимый формат"), processor])
+    monkeypatch.setattr(do_handler.CliProcessor, "from_settings", setup)
+    monkeypatch.setattr(do_handler, "reply_context", AsyncMock(return_value=None))
+    sent = []
+
+    async def answer(_message, text, **kwargs):
+        sent.append((text, kwargs))
+        return SimpleNamespace(delete=AsyncMock())
+
+    monkeypatch.setattr(do_handler, "answer_text", answer)
+    monkeypatch.setattr(do_handler, "answer_rich_text", answer)
+    monkeypatch.setattr(do_handler, "save_answer", lambda *args: None)
+    monkeypatch.setattr(document_handler, "answer_text", answer)
+    await document_handler._execute_document_caption(
+        message, SimpleNamespace(original_path="o.pdf", text_path="o.txt"),
+        intent="action", request="Обработай",
+    )
+    data = sent[-1][1]["reply_markup"].inline_keyboard[0][0].callback_data
+    assert any("недопустимый формат" in item[0] for item in sent)
+    callback = SimpleNamespace(
+        data=data, from_user=SimpleNamespace(id=42), message=message,
+        answer=AsyncMock(side_effect=RuntimeError("ack failed")),
+    )
+    await document_handler.retry_document_action(callback)
+    assert any("ok" in item[0] for item in sent)
+
+
+async def test_document_reply_with_unavailable_session_does_not_run_without_context(
+    monkeypatch, tmp_path
+) -> None:
+    (tmp_path / ".sessions").write_text("not a directory")
+    settings = SimpleNamespace(vault_path=tmp_path)
+    monkeypatch.setattr(document_handler, "get_settings", lambda: settings)
+    monkeypatch.setattr(do_handler, "get_settings", lambda: settings)
+    execute = AsyncMock()
+    processor = SimpleNamespace(execute_prompt=execute)
+    monkeypatch.setattr(
+        do_handler.CliProcessor, "from_settings", lambda *args, **kwargs: processor
+    )
+    message = _message(caption="Обработай")
+    message.bot = SimpleNamespace(id=11)
+    message.reply_to_message = SimpleNamespace(
+        from_user=SimpleNamespace(is_bot=True, id=11), message_id=9
+    )
+    answers = []
+
+    async def answer(_message, text, **kwargs):
+        answers.append((text, kwargs))
+        return SimpleNamespace(delete=AsyncMock())
+
+    monkeypatch.setattr(do_handler, "answer_text", answer)
+    monkeypatch.setattr(document_handler, "answer_text", answer)
+    await document_handler._execute_document_caption(
+        message, SimpleNamespace(original_path="o.pdf", text_path="o.txt"),
+        intent="action", request="Обработай",
+    )
+    execute.assert_not_awaited()
+    assert "не выполнено" in answers[-1][0]
+    assert answers[-1][1]["reply_markup"]

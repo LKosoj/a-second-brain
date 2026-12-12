@@ -157,7 +157,7 @@ class DailyWorkflow:
         snapshot: str,
     ) -> tuple[dict[str, Any], int]:
         capture_data = self._host._run_json_phase(
-            self._host._build_capture_prompt(day),
+            self._host._build_capture_prompt(day, snapshot=snapshot),
             phase_name="capture",
             persist_raw_output=mode == SCHEDULED_MODE,
         )
@@ -192,6 +192,7 @@ class DailyWorkflow:
     ) -> dict[str, Any]:
         # Fingerprint what CAPTURE saw before EXECUTE runs: only these blocks
         # may be marked processed afterwards.
+        self._host._load_pending_todoist_tasks()
         execute_prompt = self._host._build_execute_prompt(day)
         self._host._exclude_changed_capture_entries(day, capture_data, snapshot)
         entries = self._host._json_dict_list(capture_data, "entries")

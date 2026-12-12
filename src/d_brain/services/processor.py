@@ -74,6 +74,7 @@ from d_brain.services.daily_workflow import (  # isort: skip
 )
 from d_brain.services.entry_status import (
     ENTRY_STATUS_ALREADY_PROCESSED,
+    ENTRY_STATUS_RE,
     DailyEntryStatus,
     daily_entry_digests,
     entry_block_digest,
@@ -179,6 +180,10 @@ _RELATIVE_TASK_DUE = re.compile(
 QUESTION_ANSWER_BLOCK_SPLIT_RE = re.compile(r"(\n[ \t]*\n+)")
 QUESTION_ANSWER_HEADING_RE = re.compile(r"^#{1,6}[ \t]+")
 QUESTION_ANSWER_TABLE_ROW_RE = re.compile(r"^[ \t]*\|")
+
+
+class TodoistQueueError(RuntimeError):
+    """The saved Todoist queue cannot be read safely."""
 
 
 class ProcessAlreadyRunningError(RuntimeError):
@@ -599,8 +604,12 @@ class CliProcessor:
         if user_id == 0:
             return ""
 
-        session = SessionStore(self.vault_path)
-        today_entries = session.get_today(user_id)
+        try:
+            session = SessionStore(self.vault_path)
+            today_entries = session.get_today(user_id)
+        except OSError:
+            logger.warning("Session context unavailable", exc_info=True)
+            return ""
         if not today_entries:
             return ""
 
@@ -1575,9 +1584,13 @@ class CliProcessor:
         """Select the latest yearly goals file."""
         return select_yearly_goals_name(self.vault_path)
 
-    def _build_injected_context(self, *, consumer: str, target_day: date) -> str:
+    def _build_injected_context(
+        self, *, consumer: str, target_day: date, daily_snapshot: str | None = None
+    ) -> str:
         """Build and touch the single eager context pack for one vault prompt."""
-        pack = ContextPackBuilder(self.vault_path).build(target_day)
+        pack = ContextPackBuilder(self.vault_path).build(
+            target_day, daily_snapshot=daily_snapshot
+        )
         self._touch_memory_paths(*pack.loaded_paths)
         logger.info(
             "Injected vault context consumer=%s bytes=%s budget=%s collapsed=%s "
@@ -1927,10 +1940,23 @@ class CliProcessor:
             payload = json.loads(
                 self._todoist_retry_path().read_text(encoding="utf-8")
             )
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except FileNotFoundError:
             return []
-        if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
-            return []
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+            raise TodoistQueueError(
+                f"Не удалось прочитать очередь Todoist: {exc}"
+            ) from exc
+        if (
+            not isinstance(payload, dict)
+            or not isinstance(payload.get("tasks"), list)
+            or any(
+                not isinstance(task, dict)
+                or not isinstance(task.get("content"), str)
+                or not task["content"].strip()
+                for task in payload["tasks"]
+            )
+        ):
+            raise TodoistQueueError("Некорректный формат очереди Todoist")
         return self._dedupe_todoist_tasks(
             [task for task in payload["tasks"] if isinstance(task, dict)]
         )
@@ -2273,11 +2299,14 @@ class CliProcessor:
         if not daily_file.exists():
             return
 
-        raw_entries = parse_daily_entry_statuses(
+        content = (
             snapshot if snapshot is not None else daily_file.read_text(encoding="utf-8")
         )
+        raw_entries = parse_daily_entry_statuses(content)
         changed = False
-        entry_to_raw = self._match_capture_entries_to_raw(entries, raw_entries)
+        entry_to_raw = self._match_capture_entries_to_raw(
+            entries, raw_entries, content=content
+        )
 
         for entry_pos, entry in enumerate(entries):
             if not isinstance(entry, dict):
@@ -2306,40 +2335,57 @@ class CliProcessor:
     def _match_capture_entries_to_raw(
         entries: list[Any],
         raw_entries: list[DailyEntryStatus],
+        *, content: str | None = None,
     ) -> dict[int, int]:
         """Map capture entry positions to raw daily entry indices."""
         used_raw_indices: set[int] = set()
         entry_to_raw: dict[int, int] = {}
 
-        # Pass 1: claim raw entries by exact (time, type) match.
+        bodies: list[tuple[str, str]] = []
+        if content is not None:
+            for match, end in entry_spans(content):
+                body = ENTRY_STATUS_RE.sub("", content[match.end():end]).strip()
+                without_source = re.sub(
+                    r"\A(?:> (?:Источник|Source): \[[^\n]*\]\([^\n]*\)\r?\n)?"
+                    r"> (?:Идентификатор источника|Source ref): "
+                    r"`telegram:-?\d+:\d+(?::edit)?`[ \t]*(?:\r?\n|$)",
+                    "", body,
+                )
+                bodies.append(
+                    (" ".join(body.split()), " ".join(without_source.split()))
+                )
+        # Match against the entire snapshot. Consuming a match must not make
+        # an incomplete or duplicated model response appear unambiguous.
+        groups: dict[tuple[int, ...], list[int]] = {}
         for entry_pos, entry in enumerate(entries):
             if not isinstance(entry, dict):
                 continue
             entry_time = str(entry.get("time") or "").strip()
             entry_type = normalize_entry_type(str(entry.get("type") or ""))
-            if not entry_time or not entry_type:
+            source = " ".join(str(entry.get("content") or "").split())
+            candidates = tuple(
+                index for index, raw in enumerate(raw_entries)
+                if raw.entry_type != "d-brain"
+                and raw.time == entry_time and raw.entry_type == entry_type
+                and (not source or (index < len(bodies) and source in bodies[index]))
+            )
+            if not candidates:
                 continue
-            for candidate_index, raw_entry in enumerate(raw_entries):
-                if candidate_index in used_raw_indices:
-                    continue
-                if raw_entry.time == entry_time and raw_entry.entry_type == entry_type:
-                    used_raw_indices.add(candidate_index)
-                    entry_to_raw[entry_pos] = candidate_index
-                    break
-
-        # Pass 2: fall back to positional order for the rest.
-        next_raw_index = 0
-        for entry_pos, entry in enumerate(entries):
-            if not isinstance(entry, dict) or entry_pos in entry_to_raw:
-                continue
-            while next_raw_index in used_raw_indices and next_raw_index < len(
-                raw_entries
+            if not source and len(candidates) > 1 and (
+                len(bodies) < len(raw_entries)
+                or len({bodies[index][1] for index in candidates}) > 1
             ):
-                next_raw_index += 1
-            if next_raw_index < len(raw_entries):
-                used_raw_indices.add(next_raw_index)
-                entry_to_raw[entry_pos] = next_raw_index
-                next_raw_index += 1
+                continue
+            groups.setdefault(candidates, []).append(entry_pos)
+
+        for candidates, positions in groups.items():
+            if len(candidates) > 1 and len(candidates) != len(positions):
+                continue
+            for index, position in zip(candidates, positions, strict=False):
+                if index not in used_raw_indices:
+                    used_raw_indices.add(index)
+                    entry_to_raw[position] = index
+
         return entry_to_raw
 
     def _exclude_changed_capture_entries(
@@ -2358,7 +2404,7 @@ class CliProcessor:
             (entry.time, entry.entry_type, digest)
             for entry, digest in zip(current_raw, current_digests, strict=True)
         )
-        matches = self._match_capture_entries_to_raw(entries, raw)
+        matches = self._match_capture_entries_to_raw(entries, raw, content=snapshot)
         for position, entry in enumerate(entries):
             if not isinstance(entry, dict):
                 continue
@@ -2408,7 +2454,9 @@ class CliProcessor:
         raw_entries = parse_daily_entry_statuses(content)
         digests = daily_entry_digests(content)
         claimed: list[tuple[str, str, str]] = []
-        matches = self._match_capture_entries_to_raw(entries, raw_entries)
+        matches = self._match_capture_entries_to_raw(
+            entries, raw_entries, content=content
+        )
         for position, raw_index in sorted(matches.items(), key=lambda item: item[1]):
             entry = entries[position]
             if (
@@ -2530,9 +2578,11 @@ class CliProcessor:
             return ""
         return calendar_ics.format_prompt_section(result.events, day, owner_now())
 
-    def _build_capture_prompt(self, day: date) -> str:
+    def _build_capture_prompt(self, day: date, *, snapshot: str | None = None) -> str:
         """Prompt for the shared capture phase."""
-        core_context = self._build_injected_context(consumer="capture", target_day=day)
+        core_context = self._build_injected_context(
+            consumer="capture", target_day=day, daily_snapshot=snapshot
+        )
         calendar_context = self._calendar_context(day)
         if calendar_context:
             calendar_context += "\n"
@@ -3638,12 +3688,16 @@ or recent vault notes before answering instead of guessing.
                 if len(word) >= 4 and word.casefold() not in stop_words
             )
         )[:4]
-        store = SessionStore(self.vault_path)
         matches: dict[tuple[int, int], dict[str, Any]] = {}
-        for term in terms:
-            for match in store.search_conversation_turns(user_id, term, limit=3):
-                key = (match["chat_id"], match["matched"]["message_id"])
-                matches.setdefault(key, match)
+        try:
+            store = SessionStore(self.vault_path)
+            for term in terms:
+                for match in store.search_conversation_turns(user_id, term, limit=3):
+                    key = (match["chat_id"], match["matched"]["message_id"])
+                    matches.setdefault(key, match)
+        except OSError:
+            logger.warning("Conversation history unavailable", exc_info=True)
+            return ""
         if not matches:
             return ""
 
@@ -5164,7 +5218,7 @@ vault answer artifacts, such as matplotlib charts, is allowed.
                     # on this same processor instance does not pick up a
                     # stale day.
                     self._scheduled_cycle_day = None
-        except ProcessAlreadyRunningError as exc:
+        except (ProcessAlreadyRunningError, TodoistQueueError) as exc:
             logger.warning("%s", exc)
             return {"error": str(exc), "processed_entries": 0}
 

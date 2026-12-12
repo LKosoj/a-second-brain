@@ -762,3 +762,16 @@ def test_real_gpg_public_and_secret_key_verification(tmp_path, monkeypatch):
     snapshot.write_bytes(snapshot.read_bytes() + b"corrupt")
     with pytest.raises(VaultBackupVerifyError, match="SHA-256"):
         service.verify_latest_snapshot()
+
+
+def test_verify_rejects_wrong_recipient_even_when_secret_key_decrypts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("FAKE_GPG_SECRET", "1")
+    service = _service(tmp_path)
+    service.create_snapshot(now=NOW)
+    monkeypatch.setenv("FAKE_GPG_KEYID", "DEADBEEFDEADBEEF")
+    with pytest.raises(
+        VaultBackupVerifyError, match="not encrypted to the configured recipient"
+    ):
+        service.verify_latest_snapshot()

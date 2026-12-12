@@ -506,6 +506,9 @@ def test_second_scheduled_run_of_the_same_day_does_not_recreate_tasks(
                     "date": day.isoformat(),
                     "entries": [
                         {
+                            "time": "10:00",
+                            "type": "text",
+                            "content": "Нужно отправить follow-up по проекту.",
                             "classification": "task",
                             "task_content": "Send follow-up",
                             "task_priority": 4,
@@ -591,6 +594,9 @@ def test_new_entry_added_after_marked_entries_is_processed_alone_on_rerun(
             if "client A" in daily_text:
                 entries.append(
                     {
+                        "time": "09:00",
+                        "type": "text",
+                        "content": "Send follow-up to client A.",
                         "classification": "task",
                         "task_content": "Follow up A",
                         "task_priority": 4,
@@ -599,6 +605,9 @@ def test_new_entry_added_after_marked_entries_is_processed_alone_on_rerun(
             if "client B" in daily_text:
                 entries.append(
                     {
+                        "time": "11:00",
+                        "type": "text",
+                        "content": "Send follow-up to client B.",
                         "classification": "task",
                         "task_content": "Follow up B",
                         "task_priority": 4,
@@ -830,7 +839,10 @@ def test_mark_daily_entries_processed_is_idempotent(tmp_path: Path) -> None:
     daily_file = _two_entry_daily(vault_path, day)
     processor = CliProcessor(vault_path)
     capture = {
-        "entries": [{"classification": "reflection"}, {"classification": "idea"}]
+        "entries": [
+            {"time": "09:00", "type": "text", "classification": "reflection"},
+            {"time": "10:00", "type": "text", "classification": "idea"},
+        ]
     }
 
     claimed = processor._claim_capture_entries(day, capture)
@@ -1186,7 +1198,11 @@ def test_mark_reads_latest_daily_after_lock(tmp_path: Path, monkeypatch) -> None
     daily_file = _two_entry_daily(vault_path, day)
     processor = CliProcessor(vault_path)
     claimed = processor._claim_capture_entries(
-        day, {"entries": [{"classification": "reflection"}, {"classification": "idea"}]}
+        day,
+        {"entries": [
+            {"time": "09:00", "type": "text", "classification": "reflection"},
+            {"time": "10:00", "type": "text", "classification": "idea"},
+        ]},
     )
     real_lock = processor_module.vault_write_lock
 

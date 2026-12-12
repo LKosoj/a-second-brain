@@ -14,6 +14,7 @@ from d_brain.bot.handlers.do import process_request
 from d_brain.bot.replies import answer_files, answer_rich_text, answer_text, edit_text
 from d_brain.clock import to_owner
 from d_brain.config import get_settings
+from d_brain.services.entry_status import parse_daily_entry_statuses
 from d_brain.services.link_summary import (
     LinkSummaryService,
     format_link_summary_message,
@@ -150,17 +151,23 @@ async def handle_text(message: Message) -> None:
                 step="Ищу ответ…",
                 args=(message.text, message.from_user.id),
             )
-            SessionStore(settings.vault_path).append(
-                message.from_user.id,
-                "question",
-                text=message.text,
-                intent_confidence=intent.get("confidence", ""),
-                intent_reason=intent.get("reason", ""),
-                workflow_name=intent.get("workflow", ""),
-                workflow_kind=intent.get("workflow_kind", ""),
-                msg_id=message.message_id,
+            try:
+                SessionStore(settings.vault_path).append(
+                    message.from_user.id,
+                    "question",
+                    text=message.text,
+                    intent_confidence=intent.get("confidence", ""),
+                    intent_reason=intent.get("reason", ""),
+                    workflow_name=intent.get("workflow", ""),
+                    workflow_kind=intent.get("workflow_kind", ""),
+                    msg_id=message.message_id,
+                )
+            except Exception:
+                logger.exception("Failed to log question to session")
+            formatted = (
+                "Ответ на вопрос · Без записи в дневник\n\n"
+                + format_process_report(report)
             )
-            formatted = format_process_report(report)
             status_message = await _upsert_status_message(
                 message,
                 status_message,
@@ -278,6 +285,17 @@ async def handle_text(message: Message) -> None:
         except Exception:
             logger.exception("Failed to prepare text capture actions")
         reply = f"✓ Сохранено в {timestamp:%H:%M}"
+        try:
+            daily = await asyncio.to_thread(
+                storage.get_daily_file(timestamp.date()).read_text, encoding="utf-8"
+            )
+            count = sum(
+                entry.entry_type != "d-brain"
+                for entry in parse_daily_entry_statuses(daily)
+            )
+            reply += f"\nЗаписей за день: {count}"
+        except Exception:
+            logger.exception("Failed to count daily entries")
         try:
             link_summary_message = format_link_summary_message(
                 result.summaries,

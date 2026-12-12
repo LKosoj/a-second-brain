@@ -389,8 +389,12 @@ def test_requested_time_phrases(expression, expected):
 @pytest.mark.parametrize(
     "expression",
     [
-        "завтра, в 25:00", "завтра вечером", "через 1 час 90 минут",
-        "завтра в 7 дня", "завтра в 7 ночи", "завтра в 7 часов ночи",
+        "завтра, в 25:00",
+        "завтра вечером",
+        "через 1 час 90 минут",
+        "завтра в 7 дня",
+        "завтра в 7 ночи",
+        "завтра в 7 часов ночи",
     ],
 )
 def test_unrecognised_time_is_not_silently_saved(expression):
@@ -466,3 +470,217 @@ async def test_saved_time_is_confirmed_when_list_redraw_fails(tmp_path, monkeypa
     await handler.apply_reminder_time(message, "завтра в 10", state)
     assert list_pending(tmp_path)[0].due_at.hour == 10
     assert "дело" in replies[-1] and "10:00" in replies[-1]
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expected", "text"),
+    [
+        ("в 15:00, завтра позвонить", (13, 15, 0), "позвонить"),
+        ("в 15:00 в понедельник созвон", (14, 15, 0), "созвон"),
+        ("в 9:30, 15 декабря созвон", (15, 9, 30), "созвон"),
+        ("через 1 час и 15 минут позвонить", (12, 13, 15), "позвонить"),
+        ("в понедельник, в 15:00 созвон", (14, 15, 0), "созвон"),
+        ("15 декабря, в 15:00 созвон", (15, 15, 0), "созвон"),
+    ],
+)
+def test_audit_date_phrases(phrase, expected, text):
+    now = datetime(2026, 12, 12, 12, tzinfo=UTC)
+    result = parse_reminder(f"напомни {phrase}", now)
+    assert result is not None
+    assert (result.due_at.day, result.due_at.hour, result.due_at.minute) == expected
+    assert result.text == text
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "в 9 завтра в понедельник созвон",
+        "в 10:00, завтра в 18:1 позвонить",
+        "в 9:30, 31 февраля созвон",
+        "15 декабря, в 25:00 созвон",
+    ],
+)
+def test_ambiguous_or_invalid_date_rejected(phrase):
+    assert (
+        parse_reminder(f"напомни {phrase}", datetime(2026, 12, 12, 12, tzinfo=UTC))
+        is None
+    )
+
+
+def test_relative_minutes_cross_midnight():
+    now = datetime(2026, 12, 12, 23, 30, tzinfo=UTC)
+    assert parse_reminder("напомни через 1 час и 15 минут позвонить", now) == Reminder(
+        datetime(2026, 12, 13, 0, 45, tzinfo=UTC), "позвонить"
+    )
+
+
+@pytest.mark.asyncio
+async def test_naive_date_skipped_and_preserved_on_delivery(
+    tmp_path, caplog, monkeypatch
+):
+    import json
+
+    record = add_reminder(
+        tmp_path, 1, Reminder(NOW - timedelta(minutes=1), "дело"), now=NOW
+    )
+    path = tmp_path / ".session" / "reminders.jsonl"
+    invalid = json.loads(path.read_text().splitlines()[0])
+    invalid["id"] = "broken"
+    invalid["due_at"] = "2026-03-01T07:00:00"
+    with path.open("a") as f:
+        f.write(json.dumps(invalid) + "\n")
+    assert [r.id for r in list_pending(tmp_path)] == [record.id]
+    assert "Skipping corrupted reminder" in caplog.text
+    sent = []
+
+    async def send(*args, **kwargs):
+        sent.append(kwargs)
+
+    monkeypatch.setattr(handler, "send_text", send)
+    await handler.run_reminder_ticker(None, tmp_path, now_fn=lambda: NOW, once=True)
+    await handler.run_reminder_ticker(None, tmp_path, now_fn=lambda: NOW, once=True)
+    assert len(sent) == 1
+    assert any(
+        json.loads(line)["id"] == "broken" for line in path.read_text().splitlines()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action,delta",
+    [("a", timedelta(minutes=15)), ("b", timedelta(hours=1)), ("t", timedelta(days=1))],
+)
+async def test_delivery_buttons_reschedule_once_and_redeliver(
+    tmp_path, monkeypatch, action, delta
+):
+    record = add_reminder(tmp_path, 1, Reminder(NOW, "дело"), now=NOW)
+    mark_sent(tmp_path, record.id, now=NOW)
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    monkeypatch.setattr(handler, "_now", lambda: NOW)
+    answers = []
+
+    async def ack(text="", **kwargs):
+        answers.append(text)
+
+    async def edit(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(handler, "edit_text", edit)
+    keyboard = handler._delivery_keyboard(record)
+    buttons = [button for row in keyboard.inline_keyboard for button in row]
+    data = next(
+        b.callback_data for b in buttons if b.callback_data.split(":")[1] == action
+    )
+    query = SimpleNamespace(
+        data=data, message=SimpleNamespace(chat=SimpleNamespace(id=1)), answer=ack
+    )
+    await handler.handle_reminder_action(query)
+    await handler.handle_reminder_action(query)
+    assert list_pending(tmp_path)[0].due_at == NOW + delta
+    assert answers[-1] == handler._STALE
+    sent = []
+
+    async def send(*args, **kwargs):
+        sent.append(kwargs)
+
+    monkeypatch.setattr(handler, "send_text", send)
+    await handler.run_reminder_ticker(
+        None, tmp_path, now_fn=lambda: NOW + delta, once=True
+    )
+    await handler.run_reminder_ticker(
+        None, tmp_path, now_fn=lambda: NOW + delta, once=True
+    )
+    assert len(sent) == 1 and sent[0]["reply_markup"]
+
+
+@pytest.mark.asyncio
+async def test_delivery_edit_cancel_done_and_other_chat(tmp_path, monkeypatch):
+    record = add_reminder(tmp_path, 1, Reminder(NOW, "дело"), now=NOW)
+    mark_sent(tmp_path, record.id, now=NOW)
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    monkeypatch.setattr(handler, "_now", lambda: NOW)
+    answers = []
+
+    async def ack(text="", **kwargs):
+        answers.append(text)
+
+    async def noop(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(handler, "edit_text", noop)
+    monkeypatch.setattr(handler, "answer_text", noop)
+
+    def data(action):
+        return f"rem:{action}:{record.id}:{handler._fingerprint(record)}"
+
+    message = SimpleNamespace(chat=SimpleNamespace(id=2), date=NOW)
+    query = SimpleNamespace(data=data("a"), message=message, answer=ack)
+    await handler.handle_reminder_action(query)
+    assert answers[-1] == handler._STALE
+    message.chat.id = 1
+    query.data = data("e")
+    state = State({})
+    await handler.handle_reminder_action(query, state)
+    await handler.handle_reminder_time_input(SimpleNamespace(text="-"), state)
+    assert state.current is None and not list_pending(tmp_path)
+    await handler.handle_reminder_action(query, state)
+    await handler.apply_reminder_time(message, "в 15:00, завтра", state)
+    assert len(list_pending(tmp_path)) == 1
+    await handler.handle_reminder_action(query, state)
+    assert answers[-1] == handler._STALE
+
+    other = add_reminder(tmp_path, 1, Reminder(NOW, "готово"), now=NOW)
+    mark_sent(tmp_path, other.id, now=NOW)
+    query.data = f"rem:g:{other.id}:{handler._fingerprint(other)}"
+    await handler.handle_reminder_action(query, state)
+    await handler.handle_reminder_action(query, state)
+    assert answers[-1] == handler._STALE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["a", "g", "e"])
+async def test_delivery_button_pressed_before_send_returns(
+    tmp_path, monkeypatch, action
+):
+    add_reminder(tmp_path, 1, Reminder(NOW, "дело"), now=NOW)
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    monkeypatch.setattr(handler, "_now", lambda: NOW)
+
+    async def noop(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(handler, "edit_text", noop)
+    monkeypatch.setattr(handler, "answer_text", noop)
+    answers = []
+
+    async def ack(text="", **kwargs):
+        answers.append(text)
+
+    state = State({})
+    message = SimpleNamespace(chat=SimpleNamespace(id=1), date=NOW)
+
+    async def send(*args, **kwargs):
+        buttons = [b for row in kwargs["reply_markup"].inline_keyboard for b in row]
+        data = next(
+            b.callback_data for b in buttons if b.callback_data.split(":")[1] == action
+        )
+        query = SimpleNamespace(data=data, message=message, answer=ack)
+        await handler.handle_reminder_action(query, state)
+        assert answers[-1] != handler._STALE
+
+    monkeypatch.setattr(handler, "send_text", send)
+    await handler.run_reminder_ticker(None, tmp_path, now_fn=lambda: NOW, once=True)
+    if action == "a":
+        assert list_pending(tmp_path)[0].due_at == NOW + timedelta(minutes=15)
+    elif action == "g":
+        assert not list_pending(tmp_path)
+        assert answers[-1] == "Готово"
+    else:
+        await handler.apply_reminder_time(message, "через 1 час", state)
+        assert list_pending(tmp_path)[0].due_at == NOW + timedelta(hours=1)

@@ -555,6 +555,14 @@ def test_handle_text_capture_offloads_daily_write_to_thread(
         def append_to_daily(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
             return None
 
+        def get_daily_file(self, day):
+            path = tmp_path / "daily.md"
+            path.write_text(
+                "## 09:00 [text]\nOne\n\n## 10:00 [d-brain]\nReport\n\n"
+                "## 12:00 [text]\nTwo\n"
+            )
+            return path
+
         def last_undoable_entry(self, day, *, source_ref):
             return SimpleNamespace(digest="abc")
 
@@ -636,9 +644,13 @@ def test_handle_text_capture_offloads_daily_write_to_thread(
     asyncio.run(text_handler.handle_text(FakeMessage()))
 
     assert calls == [
-        "classify_text_intent", "enrich_text", "append_to_daily", "last_undoable_entry"
+        "classify_text_intent", "enrich_text", "append_to_daily", "last_undoable_entry",
+        "read_text"
     ]
-    assert answers == [f"✓ Сохранено в {text_handler.to_owner(FakeMessage.date):%H:%M}"]
+    assert answers == [
+        f"✓ Сохранено в {text_handler.to_owner(FakeMessage.date):%H:%M}"
+        "\nЗаписей за день: 2"
+    ]
     assert any("Сохраняю заметку…" in item for item in status_updates)
     assert all(
         "Ветка:" not in item and "capture" not in item for item in status_updates
@@ -3231,12 +3243,14 @@ def test_handle_text_reports_a_failed_session_store_setup(
     )
     monkeypatch.setattr(text_handler, "CliProcessor", FakeProcessor)
     monkeypatch.setattr(text_handler, "answer_text", fake_answer_text)
+    monkeypatch.setattr(text_handler, "answer_rich_text", fake_answer_text)
     monkeypatch.setattr(text_handler, "edit_text", fake_edit_text)
 
     asyncio.run(text_handler.handle_text(FakeMessage()))
 
     assert len(answers) == 1
-    assert answers[0].startswith("Не удалось")
+    assert "Ответ" in answers[0]
+    assert "Без записи в дневник" in answers[0]
     assert deleted["value"] is True
 
 

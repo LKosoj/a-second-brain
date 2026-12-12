@@ -903,3 +903,26 @@ def test_digest_keeps_previous_day_when_today_empty():
     digest = run_daily_process.build_scheduled_digest(date(2026, 9, 3), result, {})
     assert "Вчера: обработано 2, пропущено 1, отложено 1" in digest
     assert "За 03.09.2026 новых записей не было" in digest
+
+
+def test_automatic_morning_checks_day_before_selected_day(tmp_path, monkeypatch):
+    _freeze_now(monkeypatch, datetime(2026, 12, 13, 9, 0))
+    calls = []
+
+    class FakeProcessor:
+        def run_scheduled_cycle(self, day, *, catch_up=False):
+            calls.append((day, catch_up))
+            return {"report": "", "processed_entries": 0}
+
+    monkeypatch.setattr(
+        run_daily_process, "get_settings", lambda: _fake_settings(tmp_path)
+    )
+    monkeypatch.setattr(
+        run_daily_process,
+        "CliProcessor",
+        SimpleNamespace(from_settings=lambda *args, **kwargs: FakeProcessor()),
+    )
+    monkeypatch.setattr(run_daily_process, "_retry_unrecognized_voice", lambda *a: None)
+    monkeypatch.setattr(sys, "argv", ["run_daily_process.py", "--skip-notify"])
+    run_daily_process.main()
+    assert calls == [(date(2026, 12, 12), True)]

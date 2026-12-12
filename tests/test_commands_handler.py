@@ -104,3 +104,17 @@ def test_router_serves_exactly_the_four_commands() -> None:
         commands.cmd_stats,
         commands.cmd_status,
     }
+
+
+@pytest.mark.parametrize("handler", [commands.cmd_stats, commands.cmd_status])
+async def test_stats_reports_unavailable_session_directory(
+    tmp_path, monkeypatch, answer, handler
+) -> None:
+    _patch_settings(monkeypatch, tmp_path)
+    (tmp_path / ".sessions").write_text("not a directory")
+
+    await handler(_message())
+
+    text = answer.await_args.args[1]
+    assert "Статистика записей недоступна" in text
+    assert "Последняя резервная копия" in text

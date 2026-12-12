@@ -8,6 +8,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.dispatcher.event.bases import SkipHandler
@@ -530,3 +531,25 @@ async def test_handle_brief_query_restore_menu_failure_still_skips(
 
     assert state.cleared is True
     assert "telegram down" in caplog.text
+
+
+@pytest.mark.parametrize("query", ["цены", "-"])
+async def test_brief_restore_failure_does_not_stop_query_or_cancel(
+    monkeypatch, query
+) -> None:
+    async def fail(*args, **kwargs):
+        raise RuntimeError("telegram down")
+
+    process = AsyncMock()
+    monkeypatch.setattr(brief_handler, "restore_menu", fail)
+    monkeypatch.setattr(brief_handler, "process_brief_request", process)
+    state = FakeState(BriefCommandState.waiting_for_query.state)
+    state.data["brief_type"] = "decision"
+    message = FakeMessage(query)
+    await brief_handler.handle_brief_query(message, state)
+    assert state.cleared
+    if query == "-":
+        process.assert_not_awaited()
+        assert "отменён" in message.answers[0][0]
+    else:
+        process.assert_awaited_once_with(message, "decision", query)

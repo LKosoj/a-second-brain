@@ -54,7 +54,8 @@ _LEADING_FILLER_RE = re.compile(
 )
 
 _RELATIVE_RE = re.compile(
-    r"^через\s+(\d+)\s+(\w+)(?:\s+(\d+)\s+минут[ауы]?\b)?[,;:]?\s*", re.IGNORECASE
+    r"^через\s+(\d+)\s+(\w+)(?:\s+(?:и\s+)?(\d+)\s+минут[ауы]?\b)?[,;:]?\s*",
+    re.IGNORECASE,
 )
 
 _DAY_OFFSETS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
@@ -79,7 +80,7 @@ _MONTHS = {
     "декабря": 12,
 }
 _DATE_RE = re.compile(
-    r"^(\d{1,2})\s+(" + "|".join(_MONTHS) + r")\b\s*"
+    r"^(\d{1,2})\s+(" + "|".join(_MONTHS) + r")\b\s*,?\s*"
     r"(?:(\d{4})\b(?:\s+(?:года?\b|г\.))?\s*)?(?!\s*(?:\d{4,}\b|года?\b))"
     r"(?:(?:в\s+|(?=\d{1,2}[:.]))(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*(?:в\s+\d|\d{1,2}[:.]))\s*",
     re.IGNORECASE,
@@ -95,7 +96,7 @@ _WEEKDAYS = {
     "воскресенье": 6,
 }
 _WEEKDAY_RE = re.compile(
-    r"^во?\s+(" + "|".join(_WEEKDAYS) + r")\b\s*"
+    r"^во?\s+(" + "|".join(_WEEKDAYS) + r")\b\s*,?\s*"
     r"(?:(?:в\s+|(?=\d{1,2}[:.]))(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*(?:в\s+\d|\d{1,2}[:.]))\s*",
     re.IGNORECASE,
 )
@@ -180,7 +181,19 @@ def parse_reminder(text: str, now: datetime) -> Reminder | None:
 
     clock_match = _CLOCK_RE.match(remainder)
     if clock_match:
-        tail = remainder[clock_match.end() :]
+        tail = remainder[clock_match.end() :].lstrip(", ")
+        weekday = _WEEKDAY_RE.match(tail)
+        day = _DAY_WORD_RE.match(tail)
+        if weekday or day:
+            calendar = weekday or day
+            assert calendar is not None
+            if calendar.group(2):
+                return None
+            remainder = (
+                f"{calendar.group().strip()} {clock_match.group().strip()} "
+                + tail[calendar.end() :]
+            )
+            tail = ""
         calendar_date = _DATE_RE.match(tail)
         if calendar_date:
             if calendar_date.group(4):
@@ -235,6 +248,11 @@ def parse_reminder(text: str, now: datetime) -> Reminder | None:
         if (
             result is None
             or not result.text
+            or re.match(r"^(?:сегодня|завтра|послезавтра)\b", result.text, re.I)
+            or re.match(r"^во?\s+(?:" + "|".join(_WEEKDAYS) + r")\b", result.text, re.I)
+            or re.match(
+                r"^\d{1,2}\s+(?:" + "|".join(_MONTHS) + r")\b", result.text, re.I
+            )
             or re.match(
                 r"^(?:в\s+\d|[-–]\d|\d{1,2}[-–:.]|"
                 r"(?:и\s+)?\d+\s+(?:час(?:а|ов)?|минут[ауы]?)\b|"
@@ -365,7 +383,7 @@ def _record_to_dict(record: ReminderRecord) -> dict[str, object]:
 
 def _record_from_dict(raw: dict[str, object]) -> ReminderRecord:
     sent_at_raw = raw.get("sent_at")
-    return ReminderRecord(
+    record = ReminderRecord(
         id=str(raw["id"]),
         chat_id=int(raw["chat_id"]),  # type: ignore[call-overload]
         due_at=datetime.fromisoformat(str(raw["due_at"])),
@@ -373,9 +391,17 @@ def _record_from_dict(raw: dict[str, object]) -> ReminderRecord:
         created_at=datetime.fromisoformat(str(raw["created_at"])),
         sent_at=datetime.fromisoformat(str(sent_at_raw)) if sent_at_raw else None,
     )
+    if any(
+        value is not None and value.utcoffset() is None
+        for value in (record.due_at, record.created_at, record.sent_at)
+    ):
+        raise ValueError("Reminder date has no timezone")
+    return record
 
 
-def _read_all(path: Path) -> list[ReminderRecord]:
+def _read_all(
+    path: Path, invalid_lines: list[str] | None = None
+) -> list[ReminderRecord]:
     """Read every reminder line, skipping and logging any corrupted ones."""
     if not path.exists():
         return []
@@ -386,7 +412,9 @@ def _read_all(path: Path) -> list[ReminderRecord]:
             continue
         try:
             records.append(_record_from_dict(json.loads(line)))
-        except (json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError):
+        except json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError:
+            if invalid_lines is not None:
+                invalid_lines.append(line + "\n")
             logger.warning(
                 "Skipping corrupted reminder entry in %s at line %s",
                 path,
@@ -431,9 +459,7 @@ def add_reminder(
     )
     with _reminders_lock(path):
         with path.open("a", encoding="utf-8") as handle:
-            handle.write(
-                json.dumps(_record_to_dict(record), ensure_ascii=False) + "\n"
-            )
+            handle.write(json.dumps(_record_to_dict(record), ensure_ascii=False) + "\n")
     return record
 
 
@@ -446,7 +472,17 @@ def list_pending(vault_path: Path | str) -> list[ReminderRecord]:
     ]
 
 
-def _write_all(path: Path, records: list[ReminderRecord]) -> None:
+def list_sent(vault_path: Path | str) -> list[ReminderRecord]:
+    return [
+        record
+        for record in _read_all(_reminders_path(vault_path))
+        if record.sent_at is not None
+    ]
+
+
+def _write_all(
+    path: Path, records: list[ReminderRecord], invalid_lines: list[str]
+) -> None:
     """Rewrite the whole journal atomically (mode and group are kept), so a
     crash mid-write never leaves a half-written file.
     """
@@ -455,13 +491,12 @@ def _write_all(path: Path, records: list[ReminderRecord]) -> None:
         "".join(
             json.dumps(_record_to_dict(record), ensure_ascii=False) + "\n"
             for record in records
-        ),
+        )
+        + "".join(invalid_lines),
     )
 
 
-def is_pending_at(
-    vault_path: Path | str, reminder_id: str, due_at: datetime
-) -> bool:
+def is_pending_at(vault_path: Path | str, reminder_id: str, due_at: datetime) -> bool:
     """True while the reminder exists, is unsent and still has this ``due_at``.
 
     Read under the lock so a cancel/postpone that already landed is seen; the
@@ -492,7 +527,8 @@ def mark_sent(
     path = _reminders_path(vault_path)
     sent_at = now or owner_now()
     with _reminders_lock(path):
-        records = _read_all(path)
+        invalid_lines: list[str] = []
+        records = _read_all(path, invalid_lines)
         updated = False
         for record in records:
             if record.id == reminder_id and (due_at is None or record.due_at == due_at):
@@ -500,7 +536,7 @@ def mark_sent(
                 updated = True
         if not updated:
             return
-        _write_all(path, records)
+        _write_all(path, records, invalid_lines)
 
 
 def cancel_reminder(vault_path: Path | str, reminder_id: str) -> bool:
@@ -511,11 +547,12 @@ def cancel_reminder(vault_path: Path | str, reminder_id: str) -> bool:
     """
     path = _reminders_path(vault_path)
     with _reminders_lock(path):
-        records = _read_all(path)
+        invalid_lines: list[str] = []
+        records = _read_all(path, invalid_lines)
         kept = [record for record in records if record.id != reminder_id]
         if len(kept) == len(records):
             return False
-        _write_all(path, kept)
+        _write_all(path, kept, invalid_lines)
     return True
 
 
@@ -542,14 +579,15 @@ def postpone_reminder(
     path = _reminders_path(vault_path)
     now = now or owner_now()
     with _reminders_lock(path):
-        records = _read_all(path)
+        invalid_lines: list[str] = []
+        records = _read_all(path, invalid_lines)
         for record in records:
             if record.id != reminder_id:
                 continue
             if record.sent_at is not None:
                 return None
             record.due_at = postponed_due_at(record.due_at, now)
-            _write_all(path, records)
+            _write_all(path, records, invalid_lines)
             return record
     return None
 
@@ -560,16 +598,19 @@ def change_reminder(
     chat_id: int,
     expected_due_at: datetime,
     due_at: datetime | None,
+    *,
+    sent: bool | None = False,
 ) -> ReminderRecord | None:
-    """Change or cancel only the still-current pending reminder."""
+    """Change or cancel only the still-current reminder."""
     path = _reminders_path(vault_path)
     with _reminders_lock(path):
-        records = _read_all(path)
+        invalid_lines: list[str] = []
+        records = _read_all(path, invalid_lines)
         for record in records:
             if (
                 record.id != reminder_id
                 or record.chat_id != chat_id
-                or record.sent_at is not None
+                or (sent is not None and (record.sent_at is not None) != sent)
                 or record.due_at != expected_due_at
             ):
                 continue
@@ -577,6 +618,7 @@ def change_reminder(
                 records.remove(record)
             else:
                 record.due_at = due_at
-            _write_all(path, records)
+                record.sent_at = None
+            _write_all(path, records, invalid_lines)
             return record
     return None

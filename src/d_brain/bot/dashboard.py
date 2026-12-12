@@ -192,6 +192,7 @@ class DashboardSession:
     chat_id: int
     dashboard_message_id: int | None = None
     current_screen: DashboardScreen = "home"
+    meeting_input_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     file_root_id: str | None = None
     file_current_dir: str = ""
     file_page: int = 0
@@ -456,7 +457,7 @@ def build_help_text() -> str:
     return (
         "**Как использовать d-brain**\n\n"
         "Отправляй голосовые, текст, фото, документы и пересланные сообщения. "
-        "Бот сохранит их в vault и использует в ежедневной обработке.\n\n"
+        "Заметки попадут в дневник, вопросы и поручения бот обработает отдельно.\n\n"
         "**Команды**\n"
         "/start — показать эту справку\n"
         "/menu — открыть или пересоздать рабочее меню\n"
@@ -471,6 +472,11 @@ def build_help_text() -> str:
         "/process — показать разбор без сохранения\n"
         "/process_full — полный цикл с записью\n"
         "\n"
+        "**Примеры**\n"
+        "Заметка: `Идея для проекта` — сохранится в дневнике.\n"
+        "Вопрос: `Что мы решили по проекту?` — ответ без записи в дневник.\n"
+        "Поручение: `/do Подготовь план встречи` — выполнить задачу.\n"
+        "Напоминание: `Напомни завтра в 10 позвонить` — сообщить вовремя.\n\n"
         "_/start теперь только показывает справку, "
         "а само меню живёт отдельно в /menu._"
     )
@@ -499,7 +505,8 @@ def _today_reminder_lines(vault_path: Path | str) -> list[str]:
 
 
 def build_home_text(
-    vault_path: Path | str, user_id: int, chat_id: int | None = None
+    vault_path: Path | str, user_id: int, chat_id: int | None = None,
+    *, attention: dict[str, int | None] | None = None,
 ) -> str:
     """Build the dashboard home summary."""
     today = owner_today().isoformat()
@@ -523,11 +530,11 @@ def build_home_text(
         "**d-brain**", "", f"**Главная цель недели:** {goal or 'не задана'}",
         "", today_line,
     ]
-    try:
-        pending = _pending_daily_count(Path(vault_path), today)
-        parts.append(f"Не обработано за прошлые дни: **{pending}**")
-    except OSError:
-        parts.append("Записи за прошлые дни недоступны.")
+    if attention is None:
+        attention = _attention_counts(Path(vault_path), today)
+    attention_lines = _attention_lines(attention)
+    if attention_lines:
+        parts.extend(["", "**Требуют внимания:**", *attention_lines])
     reminders = _today_reminder_lines(vault_path)
     if reminders:
         parts.extend(["", "**Напоминания сегодня:**", *reminders])
@@ -550,48 +557,96 @@ def build_stats_text(
     backup_enabled: bool = False,
 ) -> str:
     """Build a detailed stats view for command and dashboard screens."""
-    stats = _collect_usage_stats(vault_path, user_id)
+    try:
+        stats = _collect_usage_stats(vault_path, user_id)
+    except OSError:
+        logger.warning("Usage statistics unavailable", exc_info=True)
+        stats = None
     today = owner_today().isoformat()
 
-    lines = [
-        "**Статистика**",
-        "",
-        f"**Сегодня:** {today}",
-        f"Всего записей: **{stats['today_total']}**",
-    ]
-    lines.extend(_format_counts(stats["today_counts"]))
-    lines.extend(
-        [
-            "",
-            "**За 7 дней**",
-            f"Всего записей: **{stats['week_total']}**",
-        ]
-    )
-    lines.extend(_format_counts(stats["week_counts"]))
-    pending = _pending_daily_count(Path(vault_path), today)
-    lines.extend(["", f"Не обработано за прошлые дни: **{pending}**"])
+    lines = ["**Статистика**", ""]
+    if stats is None:
+        lines.append("Статистика записей недоступна.")
+    else:
+        lines.extend(
+            [f"**Сегодня:** {today}", f"Всего записей: **{stats['today_total']}**"]
+        )
+        lines.extend(_format_counts(stats["today_counts"]))
+        lines.extend(["", "**За 7 дней**", f"Всего записей: **{stats['week_total']}**"])
+        lines.extend(_format_counts(stats["week_counts"]))
+    attention = _attention_counts(Path(vault_path), today)
+    attention_lines = _attention_lines(attention)
+    if attention_lines:
+        lines.extend(["", "**Требуют внимания:**", *attention_lines])
+        if attention["todoist"]:
+            lines.append("При следующей обработке бот повторит отправку в Todoist.")
+        if attention["voice"] or attention["daily"]:
+            lines.append("Проверь записи и голосовые через /files → «Дневные».")
     lines.append(
         f"Последняя резервная копия: {_backup_status(backup_dir, backup_enabled)}"
     )
     return "\n".join(lines)
 
 
-def _pending_daily_count(vault_path: Path, today: str) -> int:
-    count = 0
-    for path in (vault_path / "daily").glob("????-??-??.md"):
+def _attention_counts(vault_path: Path, today: str) -> dict[str, int | None]:
+    counts: dict[str, int | None] = {"todoist": 0, "voice": 0, "daily": 0}
+    try:
+        queue = json.loads((vault_path / ".session/todoist-retry.json").read_text())
+        if (
+            not isinstance(queue, dict) or not isinstance(queue.get("tasks"), list)
+            or any(
+                not isinstance(task, dict)
+                or not isinstance(task.get("content"), str)
+                or not task["content"].strip()
+                for task in queue["tasks"]
+            )
+        ):
+            raise ValueError("invalid queue")
+        counts["todoist"] = len(queue["tasks"])
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeDecodeError, ValueError):
+        counts["todoist"] = None
+    try:
+        daily_dir = vault_path / "daily"
         try:
-            day = date.fromisoformat(path.stem)
-        except ValueError:
-            continue
-        if day.isoformat() >= today:
-            continue
-        entries = parse_daily_entry_statuses(path.read_text(encoding="utf-8"))
-        count += sum(
-            entry.entry_type != "d-brain"
-            and ENTRY_STATUS_ALREADY_PROCESSED not in entry.statuses
-            for entry in entries
-        )
-    return count
+            with os.scandir(daily_dir) as entries:
+                paths = [
+                    Path(entry.path) for entry in entries if entry.name.endswith(".md")
+                ]
+        except FileNotFoundError:
+            paths = []
+        for path in paths:
+            try:
+                day = date.fromisoformat(path.stem).isoformat()
+            except ValueError:
+                continue
+            for entry in parse_daily_entry_statuses(path.read_text(encoding="utf-8")):
+                if entry.entry_type == "d-brain":
+                    continue
+                if "voice_unrecognized" in entry.statuses:
+                    counts["voice"] = (counts["voice"] or 0) + 1
+                elif (
+                    day < today
+                    and ENTRY_STATUS_ALREADY_PROCESSED not in entry.statuses
+                ):
+                    counts["daily"] = (counts["daily"] or 0) + 1
+    except (OSError, UnicodeDecodeError):
+        counts["voice"] = counts["daily"] = None
+    return counts
+
+
+def _attention_lines(counts: dict[str, int | None]) -> list[str]:
+    labels = {
+        "todoist": "Очередь Todoist",
+        "voice": "Нераспознанные голосовые",
+        "daily": "Не обработано за прошлые дни",
+    }
+    return [
+        f"{label}: **{counts[key]}**" if counts[key] is not None
+        else f"{label}: сведения недоступны"
+        for key, label in labels.items() if counts[key] != 0
+    ]
 
 
 def _backup_status(backup_dir: Path | None, enabled: bool) -> str:
@@ -618,13 +673,14 @@ def _backup_status(backup_dir: Path | None, enabled: bool) -> str:
         return "сведения недоступны"
 
 
-def build_home_keyboard() -> InlineKeyboardMarkup:
+def build_home_keyboard(*, attention: bool = False) -> InlineKeyboardMarkup:
     """Build the main inline dashboard keyboard."""
     return _keyboard(
         [
             [("✨ Поручение", "menu:do"), ("🔎 Поиск", "menu:find")],
             [("📖 Дневник", "menu:today"), ("⏰ Напоминания", "menu:reminders")],
             [("📋 Итоги дня", "menu:summaries"), ("☑ Дела на сегодня", "menu:tasks")],
+            *([[("Подробнее", "menu:stats")]] if attention else []),
             [("⋯ Ещё", "menu:more")],
             [("Закрыть меню", "menu:close")],
         ]
@@ -646,10 +702,11 @@ async def render_input(
 ) -> None:
     session = get_dashboard_session(chat_id, vault_path=vault_path)
     session.current_screen = screen
-    await render_dashboard(
-        bot, chat_id=chat_id, session=session, text=text,
-        keyboard=_keyboard([navigation_row(back)]), preferred_message_id=message_id,
-    )
+    async with session.meeting_input_lock:
+        await render_dashboard(
+            bot, chat_id=chat_id, session=session, text=text,
+            keyboard=_keyboard([navigation_row(back)]), preferred_message_id=message_id,
+        )
     if vault_path is not None:
         save_dashboard_session(vault_path, session)
 
@@ -1207,15 +1264,18 @@ async def render_home(
     """Render the dashboard home screen."""
     session = get_dashboard_session(chat_id, vault_path=vault_path)
     session.current_screen = "home"
+    attention = await asyncio.to_thread(
+        _attention_counts, Path(vault_path), owner_today().isoformat()
+    )
     home_text = await asyncio.to_thread(
-        build_home_text, vault_path, user_id or chat_id, chat_id
+        build_home_text, vault_path, user_id or chat_id, chat_id, attention=attention
     )
     await render_dashboard(
         bot,
         chat_id=chat_id,
         session=session,
         text=home_text,
-        keyboard=build_home_keyboard(),
+        keyboard=build_home_keyboard(attention=bool(_attention_lines(attention))),
         preferred_message_id=preferred_message_id,
         notice=notice,
     )
@@ -2042,6 +2102,8 @@ async def render_meeting_prep(
     notice: str | None = None,
 ) -> None:
     """Fetch today's meetings and render deterministic vault context cards."""
+    session = get_dashboard_session(chat_id, vault_path=vault_path)
+    session.current_screen = "meeting_prep"
     today = owner_today()
     url = calendar_ics_url.strip()
     if not url:
@@ -2059,17 +2121,18 @@ async def render_meeting_prep(
             calendar_configured=True,
         )
 
-    session = get_dashboard_session(chat_id, vault_path=vault_path)
-    session.current_screen = "meeting_prep"
-    await render_dashboard(
-        bot,
-        chat_id=chat_id,
-        session=session,
-        text=text,
-        keyboard=build_meeting_prep_keyboard(),
-        preferred_message_id=preferred_message_id,
-        notice=notice,
-    )
+    async with session.meeting_input_lock:
+        if session.current_screen != "meeting_prep":
+            return
+        await render_dashboard(
+            bot,
+            chat_id=chat_id,
+            session=session,
+            text=text,
+            keyboard=build_meeting_prep_keyboard(),
+            preferred_message_id=preferred_message_id,
+            notice=notice,
+        )
     save_dashboard_session(vault_path, session)
 
 

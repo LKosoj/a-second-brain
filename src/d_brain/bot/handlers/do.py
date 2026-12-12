@@ -173,11 +173,14 @@ async def handle_do_input(message: Message, bot: Bot, state: FSMContext) -> None
     await state.clear()  # Clear state immediately
     menu_message_id = data.get("menu_message_id")
     if isinstance(menu_message_id, int):
-        await render_home(
-            bot, chat_id=message.chat.id, vault_path=get_settings().vault_path,
-            user_id=message.from_user.id if message.from_user else message.chat.id,
-            preferred_message_id=menu_message_id,
-        )
+        try:
+            await render_home(
+                bot, chat_id=message.chat.id, vault_path=get_settings().vault_path,
+                user_id=message.from_user.id if message.from_user else message.chat.id,
+                preferred_message_id=menu_message_id,
+            )
+        except Exception:
+            logger.exception("Failed to restore the dashboard menu")
 
     prompt = None
 
@@ -185,7 +188,10 @@ async def handle_do_input(message: Message, bot: Bot, state: FSMContext) -> None
     picked = pick_voice_media(message)
     if picked is not None:
         _kind, media = picked
-        await message.chat.do(action="typing")
+        try:
+            await message.chat.do(action="typing")
+        except Exception:
+            logger.exception("Failed to send typing status")
         settings = get_settings()
 
         try:
@@ -276,7 +282,10 @@ async def cancel_wait(callback: CallbackQuery, state: FSMContext) -> None:
 
 async def _process_photo_request(message: Message, bot: Bot, request: str) -> None:
     """Save the photo as a usual capture, then run the request on that file."""
-    await message.chat.do(action="typing")
+    try:
+        await message.chat.do(action="typing")
+    except Exception:
+        logger.exception("Failed to send typing status")
     try:
         entry = await save_single_photo(message, bot)
     except Exception:
@@ -311,15 +320,21 @@ async def _run_album_request(message: Message, entries: list[PhotoEntry]) -> Non
     await process_request(message, f"{request}\n\nImages:\n{images}\n", user_id)
 
 
-async def process_request(message: Message, prompt: str, user_id: int = 0) -> None:
+async def process_request(
+    message: Message, prompt: str, user_id: int = 0
+) -> bool | None:
     """Process the user's request with the configured CLI."""
-    status_msg = await answer_text(message, "⏳ Выполняю поручение…")
+    try:
+        status_msg = await answer_text(message, "⏳ Выполняю поручение…")
+    except Exception:
+        logger.exception("Failed to send request status")
+        status_msg = None
 
     settings = get_settings()
-    processor = CliProcessor.from_settings(settings, owner_telegram_id=0)
 
-    async def run_with_progress() -> dict[str, object]:
-        context = await reply_context(message, settings.vault_path, user_id)
+    async def run_with_progress(
+        context: str | None, processor: CliProcessor
+    ) -> dict[str, object]:
         kwargs = {} if context is None else {"conversation_context": context}
         task = asyncio.create_task(
             asyncio.to_thread(processor.execute_prompt, prompt, user_id, **kwargs)
@@ -327,6 +342,8 @@ async def process_request(message: Message, prompt: str, user_id: int = 0) -> No
 
         async def update_progress(elapsed_seconds: float) -> None:
             elapsed = int(elapsed_seconds)
+            if status_msg is None:
+                return
             try:
                 await edit_text(
                     status_msg,
@@ -341,17 +358,31 @@ async def process_request(message: Message, prompt: str, user_id: int = 0) -> No
             on_progress=update_progress,
         )
 
+    not_started = False
+    report: dict[str, object]
     try:
-        report = await run_with_progress()
+        processor = CliProcessor.from_settings(settings, owner_telegram_id=0)
+        context = await reply_context(message, settings.vault_path, user_id)
     except ValueError as exc:
         report = {"error": str(exc)}
+        not_started = True
     except Exception:
-        logger.exception("Execute prompt task failed")
-        report = {"error": "Execution task crashed unexpectedly"}
+        logger.exception("Failed to prepare request")
+        report = {"error": "Не удалось подготовить поручение"}
+        not_started = True
+    else:
+        try:
+            report = await run_with_progress(context, processor)
+        except ValueError as exc:
+            report = {"error": str(exc)}
+        except Exception:
+            logger.exception("Execute prompt task failed")
+            report = {"error": "Execution task crashed unexpectedly"}
 
     formatted = format_process_report(report)
     try:
-        await status_msg.delete()
+        if status_msg is not None:
+            await status_msg.delete()
     except Exception:
         logger.exception("Failed to delete /do status message before final reply")
 
@@ -382,3 +413,6 @@ async def process_request(message: Message, prompt: str, user_id: int = 0) -> No
                     )
         except Exception:
             logger.exception("Failed to send /do artifacts")
+    if "error" not in report:
+        return True
+    return False if not_started else None

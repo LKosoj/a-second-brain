@@ -217,3 +217,16 @@ async def test_forwarded_voice_during_wait_state_saves_to_daily(
     assert await harness.dp.storage.get_state(harness.key) is None
     daily = (harness.vault_path / "daily" / "2026-06-15.md").read_text(encoding="utf-8")
     assert "чужая запись" in daily
+
+
+async def test_voice_typing_failure_does_not_stop_download_and_transcription(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    harness = _VoiceHarness(monkeypatch, tmp_path, transcript="бюджет")
+    await harness.wait(FindCommandState.waiting_for_input, find_entered_at=time.time())
+    harness.bot.session.make_request = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError("typing failed")
+    )
+    await harness.send_voice()
+    assert harness.find_calls == ["бюджет"]
+    harness.bot.download_file.assert_awaited_once()

@@ -1,6 +1,7 @@
 """Command handlers for /start, /help, /stats."""
 
 import asyncio
+import logging
 
 from aiogram import Router
 from aiogram.filters import Command
@@ -12,6 +13,7 @@ from d_brain.config import get_settings
 from d_brain.services.session import SessionStore
 
 router = Router(name="commands")
+logger = logging.getLogger(__name__)
 
 
 @router.message(Command("start"))
@@ -31,15 +33,22 @@ async def _send_stats(message: Message) -> None:
     user_id = message.from_user.id if message.from_user else 0
     settings = get_settings()
 
-    session = SessionStore(settings.vault_path)
-    session.append(user_id, "command", cmd="/stats")
-    text = await asyncio.to_thread(
-        build_stats_text,
-        settings.vault_path,
-        user_id,
-        backup_dir=settings.vault_backup_dir,
-        backup_enabled=bool(settings.vault_backup_gpg_recipient),
-    )
+    try:
+        session = SessionStore(settings.vault_path)
+        session.append(user_id, "command", cmd="/stats")
+    except Exception:
+        logger.exception("Failed to log stats command")
+    try:
+        text = await asyncio.to_thread(
+            build_stats_text,
+            settings.vault_path,
+            user_id,
+            backup_dir=settings.vault_backup_dir,
+            backup_enabled=bool(settings.vault_backup_gpg_recipient),
+        )
+    except OSError:
+        logger.exception("Failed to read stats")
+        text = "Статистика недоступна: не удалось прочитать журнал."
     await answer_text(message, text)
 
 

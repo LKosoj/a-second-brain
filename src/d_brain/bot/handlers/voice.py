@@ -211,7 +211,10 @@ async def handle_voice(
     initial_state = await state.get_state() if state is not None else None
     initial_data = await state.get_data() if state is not None else None
 
-    await message.chat.do(action="typing")
+    try:
+        await message.chat.do(action="typing")
+    except Exception:
+        logger.exception("Failed to send typing status")
 
     settings = get_settings()
     storage = VaultStorage(settings.vault_path, settings.content_language)

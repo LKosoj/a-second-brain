@@ -14,7 +14,7 @@ import hashlib
 import logging
 import secrets
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
 
@@ -46,6 +46,7 @@ from d_brain.services.reminders import (
     is_pending_at,
     is_reminder_request,
     list_pending,
+    list_sent,
     mark_sent,
     parse_reminder,
     postponed_due_at,
@@ -64,8 +65,10 @@ def format_reminder_confirmation(record: ReminderRecord) -> str:
     due = to_owner(record.due_at)
     days = (due.date() - _now().date()).days
     relative = "сегодня, " if days == 0 else "завтра, " if days == 1 else ""
-    return (f"⏰ Напомню\nДата: {relative}{due:%d.%m.%Y}\n"
-            f"Время: {due:%H:%M}\nТекст: {record.text}")
+    return (
+        f"⏰ Напомню\nДата: {relative}{due:%d.%m.%Y}\n"
+        f"Время: {due:%H:%M}\nТекст: {record.text}"
+    )
 
 
 async def create_reminder_from_text(
@@ -177,6 +180,12 @@ async def apply_reminder_time(message: Message, text: str, state: FSMContext) ->
     data = await state.get_data()
     try:
         pending = await _pending_for_chat(message.chat.id)
+        if data.get("reminder_sent"):
+            pending += [
+                r
+                for r in await asyncio.to_thread(list_sent, get_settings().vault_path)
+                if r.chat_id == message.chat.id
+            ]
     except Exception:
         logger.exception("Failed to read reminder for time change")
         await state.clear()
@@ -209,6 +218,7 @@ async def apply_reminder_time(message: Message, text: str, state: FSMContext) ->
             message.chat.id,
             record.due_at,
             parsed.due_at,
+            sent=None if data.get("reminder_sent") else False,
         )
     except Exception:
         logger.exception("Failed to change reminder time")
@@ -404,7 +414,7 @@ async def handle_reminder_action(
         return
     if (
         len(parts) not in (4, 5)
-        or parts[1] not in ("c", "p", "n", "x")
+        or parts[1] not in ("c", "p", "n", "x", "a", "b", "t", "g", "e")
         or (len(parts) == 5 and not parts[4].isdigit())
     ):
         await query.answer("Некорректная кнопка")
@@ -418,9 +428,16 @@ async def handle_reminder_action(
 
     settings = get_settings()
     try:
-        pending = await _pending_for_chat(chat.id)
-        record = next((r for r in pending if r.id == reminder_id), None)
+        sent_action = action in ("a", "b", "t", "g", "e")
         now = _now()
+        pending = await _pending_for_chat(chat.id)
+        if sent_action:
+            pending = [r for r in pending if r.due_at <= now] + [
+                r
+                for r in await asyncio.to_thread(list_sent, settings.vault_path)
+                if r.chat_id == chat.id
+            ]
+        record = next((r for r in pending if r.id == reminder_id), None)
         if (
             record is None
             or _fingerprint(
@@ -431,7 +448,7 @@ async def handle_reminder_action(
             await query.answer(_STALE)
             return
 
-        if action == "n":
+        if action in ("n", "e"):
             if state is None:
                 await query.answer(_STALE)
                 return
@@ -443,6 +460,7 @@ async def handle_reminder_action(
                 reminder_fingerprint=fingerprint,
                 reminder_wait_token=token,
                 reminder_entered_at=entered_at,
+                reminder_sent=sent_action,
             )
             if len(parts) == 5:
                 await state.update_data(
@@ -493,7 +511,15 @@ async def handle_reminder_action(
                     parse_mode=None,
                 )
             return
-        target = postponed_due_at(record.due_at, now) if action == "p" else None
+        target = (
+            now + timedelta(minutes=15)
+            if action == "a"
+            else now + timedelta(hours=1)
+            if action == "b"
+            else postponed_due_at(record.due_at, now)
+            if action in ("p", "t")
+            else None
+        )
         changed = await asyncio.to_thread(
             change_reminder,
             settings.vault_path,
@@ -501,9 +527,16 @@ async def handle_reminder_action(
             chat.id,
             record.due_at,
             target,
+            sent=None if sent_action else False,
         )
         result = (
-            (f"Перенесено на {target:%d.%m %H:%M}" if target else "Отменено")
+            (
+                f"Перенесено на {target:%d.%m %H:%M}"
+                if target
+                else "Готово"
+                if action == "g"
+                else "Отменено"
+            )
             if changed
             else _STALE
         )
@@ -513,6 +546,14 @@ async def handle_reminder_action(
         return
 
     await query.answer(result)
+    if sent_action:
+        if changed:
+            await edit_text(
+                cast(Message, query.message),
+                f"⏰ Напоминание: {record.text}\n\n{result}",
+                parse_mode=None,
+            )
+        return
     # The action is already done; a failed redraw is only worth a log line.
     try:
         pending = await _pending_for_chat(chat.id)
@@ -520,6 +561,23 @@ async def handle_reminder_action(
         await edit_text(query.message, text, parse_mode=None, reply_markup=keyboard)  # type: ignore[arg-type]
     except Exception:
         logger.exception("Failed to redraw reminders list")
+
+
+def _delivery_keyboard(record: ReminderRecord) -> InlineKeyboardMarkup:
+    fingerprint = _fingerprint(record)
+
+    def button(label: str, action: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(
+            text=label, callback_data=f"rem:{action}:{record.id}:{fingerprint}"
+        )
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [button("Через 15 мин", "a"), button("Через час", "b")],
+            [button("Завтра", "t"), button("Готово", "g")],
+            [button("Изменить время", "e")],
+        ]
+    )
 
 
 def _now() -> datetime:
@@ -570,6 +628,7 @@ async def run_reminder_ticker(
                             chat_id=record.chat_id,
                             text=f"⏰ Напоминание: {record.text}",
                             parse_mode=None,
+                            reply_markup=_delivery_keyboard(record),
                         )
                         delivered.add(key)
                 except Exception:

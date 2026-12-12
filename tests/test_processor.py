@@ -1692,12 +1692,19 @@ def test_process_daily_scheduled_preserves_side_effect_order(tmp_path: Path) -> 
         )
         if phase_name == "capture":
             return {
-                "entries": [{"classification": "task", "task_content": "Звонок"}]
+                "entries": [
+                    {
+                        "time": "10:00",
+                        "type": "text",
+                        "classification": "task",
+                        "task_content": "Звонок",
+                    }
+                ]
             }
         return {"tasks_created": [], "thoughts_saved": [], "crm_updated": []}
 
     processor._run_json_phase = run_json_phase  # type: ignore[method-assign]
-    processor._build_capture_prompt = lambda target_day: "capture"  # type: ignore[method-assign]
+    processor._build_capture_prompt = lambda target_day, **kwargs: "capture"  # type: ignore[method-assign]
     processor._build_execute_prompt = lambda target_day: "execute"  # type: ignore[method-assign]
     processor._build_reflect_prompt = lambda target_day: "reflect"  # type: ignore[method-assign]
     processor._apply_entry_status_guardrails = (  # type: ignore[method-assign]
@@ -3245,9 +3252,11 @@ def test_changed_and_unrecognized_entries_are_excluded(tmp_path: Path) -> None:
     daily.write_text(snapshot.replace("старый текст", "новый текст"), encoding="utf-8")
     processor = CliProcessor(vault)
     capture = {"entries": [
-        {"time": "10:00", "type": "text", "classification": "task",
+        {"time": "10:00", "type": "text", "content": "старый текст",
+         "classification": "task",
          "task_content": "старый"},
-        {"time": "10:00", "type": "text", "classification": "idea"},
+        {"time": "10:00", "type": "text", "content": "сохранённый текст",
+         "classification": "idea"},
         {"time": "11:00", "type": "voice", "classification": "idea"},
     ]}
     processor._exclude_changed_capture_entries(day, capture, snapshot)

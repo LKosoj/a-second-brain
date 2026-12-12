@@ -63,9 +63,11 @@ class ContextPackBuilder:
         self.manifest = manifest or load_manifest_for_vault(self.vault_path)
         self.project_root = self.vault_path.parent
 
-    def build(self, target_day: date) -> ContextPack:
+    def build(
+        self, target_day: date, *, daily_snapshot: str | None = None
+    ) -> ContextPack:
         """Render all core sections and collapse only whole surrenderable units."""
-        sections = self._sections(target_day)
+        sections = self._sections(target_day, daily_snapshot=daily_snapshot)
         collapsed: list[str] = []
         text = self._render(sections, collapsed)
         for section in sorted(
@@ -94,7 +96,9 @@ class ContextPackBuilder:
             loaded_paths=tuple(loaded_paths),
         )
 
-    def _sections(self, target_day: date) -> list[ContextSection]:
+    def _sections(
+        self, target_day: date, *, daily_snapshot: str | None = None
+    ) -> list[ContextSection]:
         yearly_name = select_yearly_goals_name(self.vault_path)
         return [
             ContextSection(
@@ -111,7 +115,10 @@ class ContextPackBuilder:
             self._file_section("weekly_goals", "goals/3-weekly.md", None),
             self._file_section("monthly_goals", "goals/2-monthly.md", 30),
             self._file_section("yearly_goals", f"goals/{yearly_name}", 30),
-            self._file_section("today_daily", f"daily/{target_day.isoformat()}.md", 30),
+            self._file_section(
+                "today_daily", f"daily/{target_day.isoformat()}.md", 30,
+                content_override=daily_snapshot,
+            ),
             self._file_section(
                 "yesterday_daily",
                 f"daily/{(target_day - timedelta(days=1)).isoformat()}.md",
@@ -151,8 +158,13 @@ class ContextPackBuilder:
         name: str,
         relative_path: str,
         surrender_priority: int | None,
+        *,
+        content_override: str | None = None,
     ) -> ContextSection:
-        content, error = self._read_relative(relative_path)
+        if content_override is None:
+            content, error = self._read_relative(relative_path)
+        else:
+            content, error = content_override, ""
         fallback = f"[core source unavailable: {relative_path}; {error}]"
         if content is None:
             return ContextSection(name, fallback, fallback, surrender_priority)

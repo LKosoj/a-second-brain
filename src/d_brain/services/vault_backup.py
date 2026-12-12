@@ -472,15 +472,6 @@ class EncryptedVaultBackupService:
         except RuntimeError as exc:
             raise VaultBackupVerifyError(str(exc)) from exc
 
-        unverified = "no secret key on this host"
-        if self._has_secret_key():
-            try:
-                files = self._count_decrypted_files(snapshot)
-            except _DecryptionNotVerified as exc:
-                unverified = f"gpg cannot unlock the secret key in batch mode: {exc}"
-            else:
-                return self._verified_result(snapshot, digest, files, warnings)
-
         key_ids = {
             match.upper() for match in _PUBKEY_KEYID.findall(packets)
         } - {_HIDDEN_KEYID}
@@ -491,6 +482,16 @@ class EncryptedVaultBackupService:
                 )
         else:
             warnings.append("recipient key id is hidden in the snapshot: not compared")
+
+        unverified = "no secret key on this host"
+        if self._has_secret_key():
+            try:
+                files = self._count_decrypted_files(snapshot)
+            except _DecryptionNotVerified as exc:
+                unverified = f"gpg cannot unlock the secret key in batch mode: {exc}"
+            else:
+                return self._verified_result(snapshot, digest, files, warnings)
+
         warnings.append(
             f"decryption not verified: {unverified}; "
             "run a restore drill on the key-holding machine"

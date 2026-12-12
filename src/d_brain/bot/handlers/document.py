@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from datetime import datetime
 
-from aiogram import Bot, Router
+from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from d_brain.bot.handlers.do import process_request
 from d_brain.bot.replies import (
@@ -42,6 +48,7 @@ from d_brain.services.storage import VaultStorage
 router = Router(name="document")
 logger = logging.getLogger(__name__)
 _background_tasks: set[asyncio.Task[None]] = set()
+_pending_retries: dict[tuple[int, int], tuple[str, Message, str]] = {}
 
 
 def _track_background_task(task: asyncio.Task[None]) -> None:
@@ -192,6 +199,8 @@ async def _process_document_upload(
     ("[forward from: ...]") that _source_trust_level's daily/ branch reads.
     """
 
+    archived = False
+    daily_saved = False
     try:
         caption_intent = (
             TEXT_INTENT_ACTION
@@ -220,6 +229,7 @@ async def _process_document_upload(
             forwarded=forwarded,
         )
 
+        archived = True
         storage = VaultStorage(service.vault_path, service.content_language)
         await asyncio.to_thread(
             storage.append_to_daily,
@@ -229,32 +239,40 @@ async def _process_document_upload(
             source=source,
         )
 
-        session = SessionStore(service.vault_path)
-        await asyncio.to_thread(
-            session.append,
-            message.from_user.id if message.from_user else 0,
-            "document",
-            file_name=file_name,
-            format=result.extraction.format,
-            title=result.extraction.title,
-            original_path=result.original_path,
-            text_path=result.text_path,
-            note_path=result.note_path,
-            summary=result.daily_summary,
-            warnings=result.extraction.warnings,
-            forwarded=forwarded,
-            msg_id=message.message_id,
-            source_ref=source.ref,
-            source_url=source.url,
-        )
+        daily_saved = True
+        journal_failed = False
+        try:
+            session = SessionStore(service.vault_path)
+            await asyncio.to_thread(
+                session.append,
+                message.from_user.id if message.from_user else 0,
+                "document",
+                file_name=file_name,
+                format=result.extraction.format,
+                title=result.extraction.title,
+                original_path=result.original_path,
+                text_path=result.text_path,
+                note_path=result.note_path,
+                summary=result.daily_summary,
+                warnings=result.extraction.warnings,
+                forwarded=forwarded,
+                msg_id=message.message_id,
+                source_ref=source.ref,
+                source_url=source.url,
+            )
+        except Exception:
+            journal_failed = True
+            logger.exception("Failed to log document to session")
 
         final_text = (
             "⏳ Файл подготовлен. Перехожу к выполнению поручения."
             if caption_intent == TEXT_INTENT_ACTION
             else service.build_result_message(result, file_name=file_name)
         )
+        if journal_failed:
+            final_text += "\nФайл и запись сохранены. Служебный журнал недоступен."
         # Nested so the fallback send is covered too (code review): the
-        # archive, the daily entry and the session record above have all
+        # archive and the daily entry above have both
         # committed by now, so no failure of the *delivery* may reach the
         # outer handler -- it reports "не удалось обработать документ", and
         # the fallback was the one path here that could still get there.
@@ -274,7 +292,10 @@ async def _process_document_upload(
 
     except Exception:
         logger.exception("Document processing failed")
-        error_text = "❌ Не удалось обработать документ. Подробности в логе."
+        if archived and not daily_saved:
+            error_text = "❌ Файл в архиве. Не удалось сохранить запись в дневник."
+        else:
+            error_text = "❌ Не удалось обработать документ. Файл получен."
         # Nested for the same reason as the success path above (code review):
         # this whole coroutine runs as a background task nobody awaits, so a
         # fallback that raised here died in the task and took the error
@@ -328,4 +349,51 @@ async def _execute_document_caption(
             f"Original document: {settings.vault_path / result.original_path}\n"
             f"Extracted text: {settings.vault_path / result.text_path}\n"
         )
-        await process_request(message, prompt, message.from_user.id)
+        success = await process_request(message, prompt, message.from_user.id)
+        await _report_action_outcome(message, prompt, message.from_user.id, success)
+
+
+async def _report_action_outcome(
+    message: Message, prompt: str, user_id: int, success: bool | None
+) -> None:
+    if success is False:
+        await _offer_retry(message, prompt, user_id)
+    elif success is None:
+        await answer_text(
+            message, "Файл и запись сохранены. Результат поручения неизвестен.",
+            parse_mode=None,
+        )
+
+
+async def _offer_retry(message: Message, prompt: str, user_id: int) -> None:
+    token = secrets.token_urlsafe(12)
+    _pending_retries[(user_id, message.chat.id)] = (token, message, prompt)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="Повторить поручение", callback_data=f"document:retry:{token}"
+    )]])
+    await answer_text(
+        message, "Файл и запись сохранены. Поручение не выполнено.",
+        parse_mode=None, reply_markup=keyboard,
+    )
+
+
+@router.callback_query(F.data.startswith("document:retry:"))
+async def retry_document_action(callback: CallbackQuery) -> None:
+    token = (callback.data or "").removeprefix("document:retry:")
+    if callback.message is None:
+        await callback.answer("Кнопка устарела")
+        return
+    key = (callback.from_user.id, callback.message.chat.id)
+    pending = _pending_retries.get(key)
+    if pending is None or pending[0] != token:
+        await callback.answer("Кнопка устарела")
+        return
+    del _pending_retries[key]
+    try:
+        await callback.answer()
+    except Exception:
+        logger.exception("Failed to acknowledge document retry")
+    _, message, prompt = pending
+    user_id = callback.from_user.id
+    success = await process_request(message, prompt, user_id)
+    await _report_action_outcome(message, prompt, user_id, success)

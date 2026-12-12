@@ -139,7 +139,10 @@ async def handle_brief_query(message: Message, state: FSMContext) -> None:
 
     brief_type = data.get("brief_type")
     await state.clear()
-    await restore_menu(message, menu_message_id)
+    try:
+        await restore_menu(message, menu_message_id)
+    except Exception:
+        logger.exception("Failed to restore the dashboard menu")
 
     if query == "-" or not isinstance(brief_type, str) or brief_type not in BRIEF_TYPES:
         await answer_text(message, "Сбор справки отменён. Открыть меню: /menu")

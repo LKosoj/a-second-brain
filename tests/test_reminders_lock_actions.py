@@ -41,8 +41,8 @@ def _race_add_during_mark_sent(monkeypatch, tmp_path, *, locked: bool):
         _add(tmp_path, "B")
         settled.set()
 
-    def patched_read(path):
-        records = original_read(path)
+    def patched_read(path, invalid_lines=None):
+        records = original_read(path, invalid_lines)
         if not started["done"]:
             started["done"] = True
             thread = threading.Thread(target=worker)

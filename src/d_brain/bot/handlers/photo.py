@@ -262,22 +262,25 @@ async def _save_photo(
 def _log_photo_session(message: Message, entry: PhotoEntry) -> None:
     """Append photo metadata to session storage."""
     settings = get_settings()
-    session = SessionStore(settings.vault_path)
     user_id = message.from_user.id if message.from_user else 0
-    session.append(
-        user_id,
-        "photo",
-        path=entry.relative_path,
-        caption=entry.caption,
-        description=(entry.analysis or {}).get("description", ""),
-        ocr_text=(entry.analysis or {}).get("ocr_text", ""),
-        youtube_urls=list(entry.youtube_urls),
-        msg_id=entry.message_id,
-        media_group_id=message.media_group_id or "",
-        source_ref=entry.source.ref,
-        source_url=entry.source.url,
-        forwarded=entry.forwarded,
-    )
+    try:
+        session = SessionStore(settings.vault_path)
+        session.append(
+            user_id,
+            "photo",
+            path=entry.relative_path,
+            caption=entry.caption,
+            description=(entry.analysis or {}).get("description", ""),
+            ocr_text=(entry.analysis or {}).get("ocr_text", ""),
+            youtube_urls=list(entry.youtube_urls),
+            msg_id=entry.message_id,
+            media_group_id=message.media_group_id or "",
+            source_ref=entry.source.ref,
+            source_url=entry.source.url,
+            forwarded=entry.forwarded,
+        )
+    except Exception:
+        logger.exception("Failed to log photo to session")
 
 
 async def _flush_album(
