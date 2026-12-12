@@ -2,11 +2,10 @@
 
 Scheduled catch-up: systemd's ``Persistent=true`` can fire this process late
 (e.g. at 09:00 the next morning for a missed 21:00 run). Without ``--date``,
-a ``--mode scheduled`` run observed before the scheduled hour is treated as a
-delayed catch-up and processes yesterday instead of today. The scheduled
-hour is read from the ``SCHEDULED_PROCESS_HOUR`` env var, else from the hour
-of ``DAILY_PROCESS_TIME`` (the timer time), else
-``DEFAULT_SCHEDULED_PROCESS_HOUR`` below; pass ``--date`` to override.
+a ``--mode scheduled`` run observed before the scheduled time is treated as a
+delayed catch-up and processes yesterday instead of today. An explicit
+``SCHEDULED_PROCESS_HOUR`` overrides the hour and minute in ``DAILY_PROCESS_TIME``.
+Pass ``--date`` to select a day explicitly.
 """
 
 import argparse
@@ -53,20 +52,19 @@ def _resolve_processing_day(mode: str) -> date:
     A systemd timer with ``Persistent=true`` can fire late -- e.g. at 09:00
     the next morning for a missed 21:00 run. Today's date would then pick
     the new day and leave yesterday's entries unprocessed. For
-    ``--mode scheduled`` runs, a run observed before the scheduled hour
-    (``SCHEDULED_PROCESS_HOUR`` env var, else the hour of
-    ``DAILY_PROCESS_TIME``, else ``DEFAULT_SCHEDULED_PROCESS_HOUR``) is
-    treated as a delayed catch-up for yesterday.
-
-    Limitation: with a cut-off hour of 0 (timer at 00:00-00:59) no run can
-    be earlier than the scheduled hour, so a late run after midnight is
-    never recognised as a catch-up and takes the new, empty day.
+    ``--mode scheduled`` runs, compare the owner's local clock with the
+    configured time. An explicit hour override has a zero minute component.
     """
     now = owner_now()
     if mode != SCHEDULED_MODE:
         return now.date()
     hour = _read_scheduled_process_hour()
-    if now.hour < hour:
+    minute = 0
+    if os.environ.get("SCHEDULED_PROCESS_HOUR") is None:
+        parsed = parse_clock_time(os.environ.get("DAILY_PROCESS_TIME", ""))
+        if parsed is not None:
+            minute = parsed[1]
+    if (now.hour, now.minute) < (hour, minute):
         return now.date() - timedelta(days=1)
     return now.date()
 
@@ -180,6 +178,7 @@ def _build_scheduled_digest(
 ) -> str:
     """Build one short always-sent Telegram digest for scheduled processing."""
     heading = f"**🧠 D-Brain — {day.isoformat()}**"
+    day_label = f"За {day:%d.%m.%Y}"
     daily_empty = bool(result.get("empty_daily"))
     periodic_cycles = result.get("periodic_cycles")
     if not isinstance(periodic_cycles, list):
@@ -203,6 +202,8 @@ def _build_scheduled_digest(
                 "",
                 "Ежедневная обработка завершилась с ошибкой.",
                 f"`{error_text}`",
+                *([f"Вчера: `{result['previous_daily_error']}`"]
+                  if result.get("previous_daily_error") else []),
             ]
         )
 
@@ -216,6 +217,37 @@ def _build_scheduled_digest(
 
     daily_error = str(result.get("daily_error") or "").strip()
     lines = [heading, ""]
+    previous = result.get("previous_daily")
+    if isinstance(previous, dict):
+        previous_error = result.get("previous_daily_error")
+        if previous_error:
+            lines.append(f"Вчера: ошибка `{previous_error}`")
+        else:
+            counts = previous.get("entry_counts", {})
+            lines.append(
+                f"Вчера: обработано {counts.get('processed', 0)}, "
+                f"пропущено {counts.get('skipped', 0)}, "
+                f"отложено {counts.get('deferred', 0)}"
+            )
+            previous_execute = previous.get("execute_data", {})
+            for key, label in (
+                ("tasks_created", "Созданы задачи"),
+                ("tasks_pending", "Ждут повтора"),
+                ("tasks_unconfirmed", "Не подтверждены"),
+            ):
+                titles = [str(task.get("content") or "").strip()
+                          for task in _dict_list(previous_execute, key)]
+                titles = [title for title in titles if title]
+                if titles:
+                    lines.append(f"Вчера — {label}: {', '.join(titles)}")
+        lines.append("")
+    counts = daily_result.get("entry_counts")
+    if isinstance(counts, dict) and counts:
+        lines.append(
+            f"{day_label}: обработано {counts.get('processed', 0)}, "
+            f"пропущено {counts.get('skipped', 0)}, "
+            f"отложено {counts.get('deferred', 0)}"
+        )
     if daily_error:
         # Only the daily part failed: say so, and still show the rest below.
         lines.extend(["**Ежедневная обработка: ошибка**", f"`{daily_error}`"])
@@ -223,18 +255,13 @@ def _build_scheduled_digest(
         if disabled_notice:
             lines.extend(["", disabled_notice])
     elif daily_empty:
-        lines.append("Сегодня новых записей не было.")
+        lines.append(f"{day_label} новых записей не было.")
     else:
-        lines.extend(
-            [
-                "Ежедневная обработка завершена.",
-                (
-                    f"Записей обработано: **{processed_entries}** | "
-                    f"задач: **{len(tasks_created)}** | "
-                    f"мыслей: **{len(thoughts_saved)}** | "
-                    f"CRM: **{len(crm_updated)}**"
-                ),
-            ]
+        lines.append("Ежедневная обработка завершена.")
+        prefix = "" if counts else f"Записей обработано: **{processed_entries}** | "
+        lines.append(
+            f"{prefix}задач: **{len(tasks_created)}** | "
+            f"мыслей: **{len(thoughts_saved)}** | CRM: **{len(crm_updated)}**"
         )
 
     # Tasks that never reached Todoist (or whose creation was not confirmed)
@@ -260,6 +287,7 @@ def _build_scheduled_digest(
 
     if (
         not daily_error
+        and not previous
         and not tasks_created
         and not tasks_pending
         and not tasks_unconfirmed
@@ -269,7 +297,7 @@ def _build_scheduled_digest(
         and not audit_tasks_created
         and not audit_task_candidates
     ):
-        lines.extend(["", "По результатам сегодняшнего дня ничего нового."])
+        lines.extend(["", f"{day_label} ничего нового."])
         return "\n".join(lines)
 
     if takeaways_error:
@@ -415,7 +443,10 @@ def _notify_scheduled_digest(
     digest = _build_scheduled_digest(
         day,
         result,
-        _load_execute_payload(vault_path),
+        (result.get("daily") or {}).get("execute_data", {})
+        if ("previous_daily" in result or result.get("empty_daily")
+            or result.get("daily_error"))
+        else _load_execute_payload(vault_path),
         takeaways=takeaways,
         takeaways_error=takeaways_error,
     )
@@ -465,7 +496,13 @@ def main() -> int:
         _retry_unrecognized_voice(settings, day)
     processor = CliProcessor.from_settings(settings)
     try:
-        result = _run_processor_cycle(processor, day, args.mode)
+        automatic_today = (
+            args.mode == SCHEDULED_MODE and not args.day and day == owner_now().date()
+        )
+        if automatic_today:
+            result = processor.run_scheduled_cycle(day, catch_up=True)
+        else:
+            result = _run_processor_cycle(processor, day, args.mode)
     except Exception as exc:  # pragma: no cover - CLI boundary
         logger.exception("Daily processing crashed")
         result = {"error": f"Processing task crashed unexpectedly: {exc}"}
@@ -476,6 +513,9 @@ def main() -> int:
         sys.stderr.write(str(result["error"]).rstrip() + "\n")
         exit_code = 1
     else:
+        if result.get("previous_daily_error"):
+            sys.stderr.write(str(result["previous_daily_error"]).rstrip() + "\n")
+            exit_code = 1
         if result.get("daily_error"):
             sys.stderr.write(str(result["daily_error"]).rstrip() + "\n")
             exit_code = 1

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import cast
 
 from aiogram import Bot, F, Router
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
@@ -21,7 +22,12 @@ from d_brain.bot.handlers.photo import (
 )
 from d_brain.bot.progress import wait_for_task_with_progress
 from d_brain.bot.replies import answer_files, answer_rich_text, answer_text, edit_text
-from d_brain.bot.states import DoCommandState
+from d_brain.bot.states import (
+    DoCommandState,
+    do_wait_expired,
+    wait_deadline,
+    wait_started_at,
+)
 from d_brain.bot.voice_input import (
     VoiceInputError,
     download_voice,
@@ -77,6 +83,8 @@ async def start_do_flow(
     message: Message, state: FSMContext, *, menu_message_id: int | None = None
 ) -> None:
     """Prompt the user for the next /do input."""
+    entered_at = wait_started_at()
+    await state.update_data(do_entered_at=entered_at)
     await state.set_state(DoCommandState.waiting_for_input)
     if menu_message_id is not None:
         await state.update_data(menu_message_id=menu_message_id)
@@ -87,6 +95,7 @@ async def start_do_flow(
                 "**Что сделать?**\n\n"
                 "Отправь вопрос или поручение голосом или текстом, "
                 "или фото/файл с подписью.\n"
+                f"Жду до {wait_deadline(entered_at)} по твоему времени.\n"
                 "Для отмены нажми «Назад» или отправь `-`."
             ),
             vault_path=_optional_vault_path(),
@@ -106,10 +115,12 @@ async def cmd_do(message: Message, command: CommandObject, state: FSMContext) ->
     """Handle /do command."""
     user_id = message.from_user.id if message.from_user else 0
     current_state = await state.get_state()
+    data = await state.get_data()
 
     if (
         not command.args
         and current_state == DoCommandState.waiting_for_input.state
+        and not do_wait_expired(data.get("do_entered_at"))
     ):
         await state.clear()
         await answer_text(message, "❌ **/do отменён**")
@@ -142,6 +153,9 @@ async def handle_do_input(message: Message, bot: Bot, state: FSMContext) -> None
     resolves to ``False`` here, so they still reach this handler unaffected.
     """
     data = await state.get_data()
+    if do_wait_expired(data.get("do_entered_at")):
+        await state.clear()
+        raise SkipHandler
     await state.clear()  # Clear state immediately
     menu_message_id = data.get("menu_message_id")
     if isinstance(menu_message_id, int):

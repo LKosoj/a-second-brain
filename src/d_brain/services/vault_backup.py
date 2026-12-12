@@ -337,7 +337,7 @@ class EncryptedVaultBackupService:
 
     def _verify_encrypted_archive(self, path: Path) -> None:
         self._run_gpg(
-            [self.gpg_binary, "--batch", "--list-packets", str(path)],
+            [self.gpg_binary, "--batch", "--list-only", "--list-packets", str(path)],
             operation="GPG snapshot validation",
         )
 
@@ -460,7 +460,13 @@ class EncryptedVaultBackupService:
 
         try:
             packets = self._run_gpg(
-                [self.gpg_binary, "--batch", "--list-packets", str(snapshot)],
+                [
+                    self.gpg_binary,
+                    "--batch",
+                    "--list-only",
+                    "--list-packets",
+                    str(snapshot),
+                ],
                 operation="GPG snapshot validation",
             )
         except RuntimeError as exc:

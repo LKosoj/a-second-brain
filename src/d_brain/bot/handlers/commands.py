@@ -1,5 +1,7 @@
 """Command handlers for /start, /help, /stats."""
 
+import asyncio
+
 from aiogram import Router
 from aiogram.filters import Command
 from aiogram.types import Message
@@ -31,7 +33,14 @@ async def _send_stats(message: Message) -> None:
 
     session = SessionStore(settings.vault_path)
     session.append(user_id, "command", cmd="/stats")
-    await answer_text(message, build_stats_text(settings.vault_path, user_id))
+    text = await asyncio.to_thread(
+        build_stats_text,
+        settings.vault_path,
+        user_id,
+        backup_dir=settings.vault_backup_dir,
+        backup_enabled=bool(settings.vault_backup_gpg_recipient),
+    )
+    await answer_text(message, text)
 
 
 @router.message(Command("stats"))

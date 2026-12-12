@@ -190,7 +190,11 @@ def _patch_action_env(monkeypatch, tmp_path: Path) -> list[dict[str, Any]]:
 
 
 def _button(tmp_path: Path, record, action: str) -> str:  # noqa: ANN001
-    return f"rem:{action}:{record.id}:{reminders_handler._fingerprint(record)}"
+    target = (
+        reminders_handler.postponed_due_at(record.due_at, reminders_handler._now())
+        if action == "p" else None
+    )
+    return f"rem:{action}:{record.id}:{reminders_handler._fingerprint(record, target)}"
 
 
 async def test_reminder_cancel_callback_removes_record_and_answers_once(

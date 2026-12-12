@@ -90,7 +90,7 @@ def test_other_statuses_and_neighbour_entries_survive(tmp_path: Path) -> None:
     entries = parse_daily_entry_statuses(text)
     assert "соседняя запись" in text
     assert [e.entry_type for e in entries] == ["text", "voice"]
-    assert entries[1].statuses == ("already_processed",)
+    assert entries[1].statuses == ()
 
 
 def test_concurrent_append_during_transcription_is_kept(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -27,6 +28,12 @@ def create_bot(settings: Settings) -> Bot:
 
 def create_dispatcher() -> Dispatcher:
     """Create and configure the dispatcher with routers."""
+    from aiogram.dispatcher.event.bases import UNHANDLED
+    from aiogram.fsm.context import FSMContext
+    from aiogram.types import CallbackQuery, Message
+
+    from d_brain import config
+    from d_brain.bot import dashboard
     from d_brain.bot.handlers import (
         brief,
         commands,
@@ -45,9 +52,150 @@ def create_dispatcher() -> Dispatcher:
         voice,
         why,
     )
+    from d_brain.bot.states import (
+        WAIT_STATE_TTL_SECONDS,
+        BriefCommandState,
+        DoCommandState,
+        FindCommandState,
+        WhyCommandState,
+        do_wait_expired,
+        wait_deadline,
+    )
 
     # Use memory storage for FSM (required for /do command state)
     dp = Dispatcher(storage=MemoryStorage())
+
+    wait_modes = {
+        DoCommandState.waiting_for_input.state: (
+            "do_entered_at",
+            "do_input",
+            "Жду поручение: текст, голос, фото или файл.",
+        ),
+        FindCommandState.waiting_for_input.state: (
+            "find_entered_at",
+            "do_input",
+            "Жду слова для поиска.",
+        ),
+        WhyCommandState.waiting_for_input.state: (
+            "why_entered_at",
+            "do_input",
+            "Жду название или вопрос для /why.",
+        ),
+        BriefCommandState.waiting_for_query.state: (
+            "brief_entered_at",
+            "brief_input",
+            "",
+        ),
+        menu.GoalEditState.waiting_for_text.state: (
+            "goal_entered_at",
+            "goal_input",
+            "",
+        ),
+    }
+
+    async def sync_waiting_menu(
+        handler: MiddlewareHandler, event: TelegramObject, data: dict[str, Any]
+    ) -> Any:
+        state: FSMContext = data["state"]
+        message = event.message if isinstance(event, CallbackQuery) else event
+        if not isinstance(message, Message):
+            return await handler(event, data)
+
+        before = await state.get_state()
+        prior = await state.get_data() if before else {}
+        forwarded = isinstance(event, Message) and event.forward_origin is not None
+        if before and (
+            forwarded
+            or (
+                before == DoCommandState.waiting_for_input.state
+                and do_wait_expired(prior.get("do_entered_at"))
+            )
+        ):
+            await state.clear()
+            data["raw_state"] = None
+
+        if forwarded:
+            # Command filters also match captions. Keep forwarded content on
+            # the normal media/capture routes, even during an active wait.
+            for module in (voice, photo, document, forward):
+                result = await module.router.propagate_event("message", message, **data)
+                if result is not UNHANDLED:
+                    break
+        else:
+            result = await handler(event, data)
+
+        waiting = await state.get_state()
+        if waiting not in wait_modes and before not in wait_modes:
+            return result
+        chat_id = message.chat.id
+        user = (
+            event.from_user if isinstance(event, CallbackQuery) else message.from_user
+        )
+        user_id = user.id if user else chat_id
+        bot: Bot = data["bot"]
+        vault_path = config.get_settings().vault_path
+        session = dashboard.get_dashboard_session(chat_id, vault_path=vault_path)
+        menu_id = session.dashboard_message_id
+        if menu_id is None:
+            return result
+
+        async def home() -> None:
+            await dashboard.render_home(
+                bot,
+                chat_id=chat_id,
+                vault_path=vault_path,
+                user_id=user_id,
+                preferred_message_id=menu_id,
+            )
+
+        if waiting not in wait_modes:
+            if session.current_screen in {"do_input", "brief_input", "goal_input"}:
+                await home()
+            return result
+
+        key, screen, prompt = wait_modes[waiting]
+        entered_at = (await state.get_data()).get(key)
+        if not isinstance(entered_at, int | float) or (
+            before == waiting and prior.get(key) == entered_at
+        ):
+            return result
+        # Button handlers already draw their own prompt.
+        if prompt and isinstance(event, Message):
+            await dashboard.render_input(
+                bot,
+                chat_id=chat_id,
+                message_id=menu_id,
+                screen="do_input",
+                text=f"{prompt} Для отмены отправь `-`.\n"
+                f"Жду до {wait_deadline(entered_at)} по твоему времени.",
+                vault_path=vault_path,
+            )
+
+        async def restore_when_expired() -> None:
+            await asyncio.sleep(
+                max(0, entered_at + WAIT_STATE_TTL_SECONDS - time.time())
+            )
+            if await state.get_state() != waiting:
+                return
+            if (await state.get_data()).get(key) != entered_at:
+                return
+            current = dashboard.get_dashboard_session(chat_id, vault_path=vault_path)
+            if (
+                current.dashboard_message_id != menu_id
+                or current.current_screen != screen
+            ):
+                return
+            await state.clear()
+            try:
+                await home()
+            except Exception:
+                logger.exception("Failed to restore expired dashboard menu")
+
+        asyncio.create_task(restore_when_expired())
+        return result
+
+    dp.message.outer_middleware(sync_waiting_menu)
+    dp.callback_query.outer_middleware(sync_waiting_menu)
 
     # Register routers - ORDER MATTERS
     dp.include_router(commands.router)

@@ -1138,3 +1138,39 @@ def test_run_scheduled_cycle_appends_verify_warnings_to_the_report(
     assert "VERIFY" in result["report"]
     assert ".session/handoff.md" in result["report"]
     assert ".graph/vault-graph.json" in result["report"]
+
+
+def test_capture_tolerates_metadata_update_and_defers_only_edited_entry(
+    tmp_path: Path,
+) -> None:
+    vault = tmp_path / "vault"
+    day = date(2026, 4, 8)
+    daily = _two_entry_daily(vault, day)
+    processor = CliProcessor(vault)
+
+    def fake_run(prompt: str) -> str:
+        if "capture.md" in prompt:
+            original = daily.read_text(encoding="utf-8")
+            daily.write_text(
+                "---\naccess_count: 2\n---\n" + original.replace("second", "edited"),
+                encoding="utf-8",
+            )
+            return _capture_json_for(day, [
+                {"time": "09:00", "type": "text", "classification": "reflection"},
+                {"time": "10:00", "type": "text", "classification": "task",
+                 "task_content": "old request"},
+            ])
+        if "execute.md" in prompt:
+            captured = json.loads((vault / ".session/capture.json").read_text())
+            assert "task_content" not in captured["entries"][1]
+            return '{"tasks_created":[]}'
+        return "ok"
+
+    _stub_daily_pipeline(processor, fake_run)
+    result = processor.process_daily(day, mode=SCHEDULED_MODE)
+    assert result["entry_counts"] == {
+        "reviewed": 2, "processed": 1, "skipped": 0, "deferred": 1,
+    }
+    text = daily.read_text(encoding="utf-8")
+    assert _status_of(text, "09:00")
+    assert not _status_of(text, "10:00")

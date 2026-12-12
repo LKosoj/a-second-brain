@@ -471,3 +471,34 @@ def test_file_browser_rejects_hidden_internal_paths_for_full_vault(
 
     with pytest.raises(FileBrowserPathError):
         service.resolve_path(root_id="vault", relative_path=".session")
+
+
+def test_stats_pending_days_and_backup_states(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from d_brain.bot import dashboard
+
+    monkeypatch.setattr(dashboard, "owner_today", lambda: datetime(2026, 12, 12).date())
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (daily / "2026-12-10.md").write_text(
+        "## 10:00 [text]\nOne\n## 10:01 [d-brain]\nService\n"
+        "## 10:02 [voice]\nDone\n<!-- d-brain:entry-status: already_processed -->\n"
+    )
+    (daily / "2026-12-11.md").write_text("## 11:00 [text]\nTwo\n")
+    (daily / "2026-12-12.md").write_text("## 11:00 [text]\nToday\n")
+    backup = tmp_path / "backups"
+    assert "прошлые дни: **2**" in dashboard.build_stats_text(tmp_path, 1)
+    assert dashboard._backup_status(backup, False) == "отключено"
+    assert dashboard._backup_status(backup, True) == "нет копий"
+    backup.mkdir()
+    (backup / "vault-20261212T000000Z.tar.gz.gpg.partial").touch()
+    assert dashboard._backup_status(backup, True) == "нет копий"
+    snapshot = backup / "vault-20261212T000000Z.tar.gz.gpg"
+    snapshot.touch()
+    monkeypatch.setattr(dashboard, "to_owner", lambda moment: moment)
+    import os
+
+    os.utime(snapshot, (datetime(2026, 12, 12, tzinfo=UTC).timestamp(),) * 2)
+    assert dashboard._backup_status(backup, True) == "12.12.2026 00:00"
+    assert dashboard._backup_status(None, True) == "сведения недоступны"

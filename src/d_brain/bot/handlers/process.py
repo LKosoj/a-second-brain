@@ -51,13 +51,9 @@ async def _run_process_command(
 
     async def process_with_progress() -> dict[str, object]:
         task = asyncio.create_task(
-            asyncio.to_thread(
-                processor.run_scheduled_cycle
-                if mode == SCHEDULED_MODE
-                else processor.process_daily,
-                owner_today(),
-                **({} if mode == SCHEDULED_MODE else {"mode": mode}),
-            )
+            asyncio.to_thread(processor.run_scheduled_cycle, owner_today())
+            if mode == SCHEDULED_MODE
+            else asyncio.to_thread(processor.process_daily, owner_today(), mode=mode)
         )
 
         async def update_progress(elapsed_seconds: float) -> None:

@@ -11,7 +11,10 @@ from d_brain.bot.dashboard import build_help_text
 from d_brain.bot.handlers import commands
 from d_brain.services.session import SessionStore
 
-_patch_settings = functools.partial(patch_get_settings, module=commands)
+_patch_settings = functools.partial(
+    patch_get_settings, module=commands, vault_backup_dir=None,
+    vault_backup_gpg_recipient="",
+)
 
 
 def _message(user_id: int | None = 42) -> SimpleNamespace:
@@ -44,7 +47,7 @@ async def test_stats_and_status_answer_with_the_users_stats(
     monkeypatch.setattr(
         commands,
         "build_stats_text",
-        lambda vault, user_id: build.append((vault, user_id)) or "STATS",
+        lambda vault, user_id, **kwargs: build.append((vault, user_id)) or "STATS",
     )
     message = _message(42)
 

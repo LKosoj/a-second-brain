@@ -290,7 +290,7 @@ def _read_all(path: Path) -> list[ReminderRecord]:
     if not path.exists():
         return []
     records: list[ReminderRecord] = []
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = path.read_text(encoding="utf-8").split("\n")
     for line_number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
@@ -429,6 +429,13 @@ def cancel_reminder(vault_path: Path | str, reminder_id: str) -> bool:
     return True
 
 
+def postponed_due_at(due_at: datetime, now: datetime) -> datetime:
+    """Calculate the next date using the owner's local clock."""
+    local = due_at.astimezone(now.tzinfo)
+    base = local.date() if due_at > now else now.date()
+    return datetime.combine(base + timedelta(days=1), local.timetz())
+
+
 def postpone_reminder(
     vault_path: Path | str,
     reminder_id: str,
@@ -451,11 +458,7 @@ def postpone_reminder(
                 continue
             if record.sent_at is not None:
                 return None
-            local = record.due_at.astimezone(now.tzinfo)
-            base = local.date() if record.due_at > now else now.date()
-            record.due_at = datetime.combine(
-                base + timedelta(days=1), local.timetz()
-            )
+            record.due_at = postponed_due_at(record.due_at, now)
             _write_all(path, records)
             return record
     return None

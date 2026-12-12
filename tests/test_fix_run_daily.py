@@ -876,3 +876,26 @@ def test_resolve_processing_day_uses_owner_hour_on_utc_server(
     assert run_daily_process._resolve_processing_day(SCHEDULED_MODE) == date(
         2026, 9, 2
     )
+
+@pytest.mark.parametrize(
+    ("minute", "expected"),
+    [(29, date(2026, 9, 2)), (30, date(2026, 9, 3)), (31, date(2026, 9, 3))],
+)
+def test_processing_day_compares_minutes_at_midnight(monkeypatch, minute, expected):
+    monkeypatch.delenv("SCHEDULED_PROCESS_HOUR", raising=False)
+    monkeypatch.setenv("DAILY_PROCESS_TIME", "00:30")
+    _freeze_now(monkeypatch, datetime(2026, 9, 3, 0, minute))
+    assert run_daily_process._resolve_processing_day(SCHEDULED_MODE) == expected
+
+
+def test_digest_keeps_previous_day_when_today_empty():
+    result = {
+        "empty_daily": True,
+        "daily": {"empty_daily": True},
+        "previous_daily": {
+            "entry_counts": {"processed": 2, "skipped": 1, "deferred": 1}
+        },
+    }
+    digest = run_daily_process._build_scheduled_digest(date(2026, 9, 3), result, {})
+    assert "Вчера: обработано 2, пропущено 1, отложено 1" in digest
+    assert "За 03.09.2026 новых записей не было" in digest

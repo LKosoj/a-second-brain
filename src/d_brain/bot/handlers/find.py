@@ -33,9 +33,9 @@ from d_brain.services.vault_find import (
     FIND_QUERY_MAX_CHARS,
     FindHit,
     FindUnavailable,
-    find_in_vault,
     normalize_query,
     resolve_findable_file,
+    search_in_vault,
 )
 
 router = Router(name="find")
@@ -193,7 +193,8 @@ async def process_find_request(
     vault_path = Path(get_settings().vault_path)
     try:
         # qmd runs as a blocking subprocess; keep the event loop free.
-        hits = await asyncio.to_thread(find_in_vault, vault_path, query)
+        result = await asyncio.to_thread(search_in_vault, vault_path, query)
+        hits = list(result.hits)
     except FindUnavailable as error:
         logger.warning("/find unavailable for %r: %s", query, error)
         await answer_text(message, _UNAVAILABLE_TEXT)
@@ -215,7 +216,9 @@ async def process_find_request(
     await state.update_data(find_results=rel_paths, find_token=token)
     await answer_text(
         message,
-        build_find_text(query, hits),
+        build_find_text(query, hits)
+        + ("\n\nПоиск доступен только за сегодня и вчера." if result.partial else "")
+        + ("\nПоказаны первые 5 совпадений." if result.limited else ""),
         reply_markup=build_find_keyboard(len(hits), token),
     )
 

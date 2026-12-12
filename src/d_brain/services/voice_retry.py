@@ -109,7 +109,10 @@ def _rewrite_block(block: str, transcript: str) -> str:
     for line in block.splitlines(keepends=True):
         stripped = line.strip()
         marker = ENTRY_STATUS_RE.match(stripped)
-        if marker is not None and marker.group(1) == VOICE_UNRECOGNIZED_STATUS:
+        if marker is not None and marker.group(1) in (
+            VOICE_UNRECOGNIZED_STATUS,
+            "already_processed",
+        ):
             drop_blank = True
             continue
         if drop_blank and not stripped:

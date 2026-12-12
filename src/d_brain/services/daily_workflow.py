@@ -1,6 +1,7 @@
 """Daily capture, preview, execute, and reflect orchestration."""
 
 import logging
+from collections import Counter
 from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import date
@@ -76,8 +77,7 @@ class DailyWorkflow:
 
         lock_context = (
             self._host._scheduled_process_lock()
-            if mode == SCHEDULED_MODE
-            and not self._host._scheduled_cycle_lock_held
+            if mode == SCHEDULED_MODE and not self._host._scheduled_cycle_lock_held
             else nullcontext()
         )
         with lock_context:
@@ -110,7 +110,10 @@ class DailyWorkflow:
                     self._host._refresh_qmd_index()
                 return self._empty_result(mode)
 
-            capture_data, processed_entries = self._capture(target_day, mode=mode)
+            snapshot = daily_file.read_text(encoding="utf-8")
+            capture_data, processed_entries = self._capture(
+                target_day, mode=mode, snapshot=snapshot
+            )
             if mode == INTERACTIVE_MODE:
                 return self._preview(
                     target_day,
@@ -118,11 +121,11 @@ class DailyWorkflow:
                     processed_entries=processed_entries,
                 )
 
-            execute_data = self._execute(target_day, capture_data)
+            execute_data = self._execute(target_day, capture_data, snapshot)
             return self._reflect(
                 target_day,
                 execute_data,
-                processed_entries=processed_entries,
+                processed_entries=execute_data["entry_counts"]["processed"],
             )
 
     @staticmethod
@@ -139,6 +142,7 @@ class DailyWorkflow:
         day: date,
         *,
         mode: str,
+        snapshot: str,
     ) -> tuple[dict[str, Any], int]:
         capture_data = self._host._run_json_phase(
             self._host._build_capture_prompt(day),
@@ -148,6 +152,7 @@ class DailyWorkflow:
         self._host._apply_entry_status_guardrails(
             day=day,
             capture_data=capture_data,
+            snapshot=snapshot,
         )
         return capture_data, self._host._count_processed_entries(capture_data)
 
@@ -171,24 +176,44 @@ class DailyWorkflow:
         self,
         day: date,
         capture_data: dict[str, Any],
+        snapshot: str,
     ) -> dict[str, Any]:
         # Fingerprint what CAPTURE saw before EXECUTE runs: only these blocks
         # may be marked processed afterwards.
-        claimed_entries = self._host._claim_capture_entries(day, capture_data)
+        execute_prompt = self._host._build_execute_prompt(day)
+        self._host._exclude_changed_capture_entries(day, capture_data, snapshot)
+        claimed_entries = self._host._claim_capture_entries(
+            day, capture_data, snapshot=snapshot
+        )
         self._host._write_session_json("capture.json", capture_data)
         execute_data = self._host._run_json_phase(
-            self._host._build_execute_prompt(day),
+            execute_prompt,
             phase_name="execute",
             retry_on_parse_error=False,
         )
         self._host._reconcile_capture_todoist_tasks(capture_data, execute_data)
-        pending_count = len(self._host._json_dict_list(execute_data, "tasks_pending"))
+        entries = self._host._json_dict_list(capture_data, "entries")
+        pending = Counter(
+            " ".join(str(task.get("content") or "").split()).casefold()
+            for task in self._host._json_dict_list(execute_data, "tasks_pending")
+        )
+        deferred = sum(
+            entry.get("skip_reason") == "entry_changed_or_unrecognized"
+            for entry in entries
+        )
+        skipped = (
+            sum(entry.get("classification") == "skip" for entry in entries) - deferred
+        )
+        for entry in entries:
+            content = " ".join(str(entry.get("task_content") or "").split()).casefold()
+            if entry.get("classification") == "task" and pending[content]:
+                deferred += 1
+                pending[content] -= 1
         execute_data["entry_counts"] = {
-            "reviewed": len(self._host._json_dict_list(capture_data, "entries")),
-            "processed": max(
-                0,
-                self._host._count_processed_entries(capture_data) - pending_count,
-            ),
+            "reviewed": len(entries),
+            "processed": len(entries) - skipped - deferred,
+            "skipped": skipped,
+            "deferred": deferred,
         }
         self._host._write_session_json("execute.json", execute_data)
         self._host._normalize_saved_thoughts(execute_data, day=day)
@@ -216,6 +241,8 @@ class DailyWorkflow:
         return {
             "report": self._host._normalize_owner_report_markdown(report),
             "processed_entries": processed_entries,
+            "entry_counts": execute_data.get("entry_counts", {}),
+            "execute_data": execute_data,
             "mode": SCHEDULED_MODE,
         }
 

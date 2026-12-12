@@ -107,7 +107,7 @@ def test_execute_counts_reviewed_separately_from_processed_when_task_is_pending(
     written: dict[str, object] = {}
     capture_data = {
         "entries": [
-            {"classification": "task"},
+            {"classification": "task", "task_content": "Позвонить"},
             {"classification": "project"},
             {"classification": "skip"},
         ]
@@ -132,9 +132,12 @@ def test_execute_counts_reviewed_separately_from_processed_when_task_is_pending(
     )
     monkeypatch.setattr(processor, "_normalize_saved_thoughts", lambda *a, **k: None)
 
-    result = processor._daily_workflow._execute(date(2026, 4, 4), capture_data)
+    monkeypatch.setattr(processor, "_exclude_changed_capture_entries", lambda *a: None)
+    result = processor._daily_workflow._execute(date(2026, 4, 4), capture_data, "")
 
-    assert result["entry_counts"] == {"reviewed": 3, "processed": 1}
+    assert result["entry_counts"] == {
+        "reviewed": 3, "processed": 1, "skipped": 1, "deferred": 1
+    }
     assert written["execute.json"] == result
 
 
@@ -1732,11 +1735,10 @@ def test_process_daily_scheduled_preserves_side_effect_order(tmp_path: Path) -> 
 
     result = processor.process_daily(day, mode=SCHEDULED_MODE)
 
-    assert result == {
-        "report": "report",
-        "processed_entries": 1,
-        "mode": SCHEDULED_MODE,
-    }
+    assert result["report"] == "report"
+    assert result["processed_entries"] == 1
+    assert result["mode"] == SCHEDULED_MODE
+    assert result["entry_counts"]["processed"] == 1
     assert events == [
         "clear-session",
         "daily",
@@ -1749,7 +1751,6 @@ def test_process_daily_scheduled_preserves_side_effect_order(tmp_path: Path) -> 
         "write:capture.json",
         "execute:retry=False:raw=True",
         "reconcile-todoist",
-        "count",
         "write:execute.json",
         "normalize-thoughts",
         "memory-decay",
@@ -3227,3 +3228,85 @@ def test_handoff_section_spans_crlf_offsets_are_raw() -> None:
     assert text[start:end].strip() == "A"
     _, start, end = spans[1]
     assert text[start:end].strip() == "- x"
+
+
+def test_changed_and_unrecognized_entries_are_excluded(tmp_path: Path) -> None:
+    day = date(2026, 4, 4)
+    vault = tmp_path / "vault"
+    daily = vault / "daily" / f"{day.isoformat()}.md"
+    daily.parent.mkdir(parents=True)
+    snapshot = (
+        "## 10:00 [text]\nстарый текст\n"
+        "## 10:00 [text]\nсохранённый текст\n"
+        "## 11:00 [voice]\n<!-- d-brain:entry-status: voice_unrecognized -->\nаудио\n"
+    )
+    daily.write_text(snapshot.replace("старый текст", "новый текст"), encoding="utf-8")
+    processor = CliProcessor(vault)
+    capture = {"entries": [
+        {"time": "10:00", "type": "text", "classification": "task",
+         "task_content": "старый"},
+        {"time": "10:00", "type": "text", "classification": "idea"},
+        {"time": "11:00", "type": "voice", "classification": "idea"},
+    ]}
+    processor._exclude_changed_capture_entries(day, capture, snapshot)
+    assert [entry["classification"] for entry in capture["entries"]] == [
+        "skip", "idea", "skip"
+    ]
+    assert "task_content" not in capture["entries"][0]
+    assert len(processor._claim_capture_entries(day, capture, snapshot=snapshot)) == 2
+
+
+def test_scheduled_catchup_checks_actual_previous_day_statuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+
+    day = date(2026, 4, 4)
+    previous = date(2026, 4, 3)
+    vault = tmp_path / "vault"
+    daily = vault / "daily" / f"{previous.isoformat()}.md"
+    daily.parent.mkdir(parents=True)
+    daily.write_text(
+        "## 09:00 [text]\n<!-- d-brain:entry-status: already_processed -->\nготово\n"
+        "## 23:59 [text]\nпоздняя запись\n", encoding="utf-8"
+    )
+    processor = CliProcessor(vault)
+    seen = []
+    monkeypatch.setattr(processor, "_scheduled_process_lock", lambda: nullcontext())
+    monkeypatch.setattr(
+        processor, "process_daily",
+        lambda target, **kwargs: (
+            seen.append((target, processor._restricted_mode)) or {}
+        ),
+    )
+    monkeypatch.setattr(processor, "_run_scheduled_cycle_locked", lambda target: {})
+    processor.run_scheduled_cycle(day, catch_up=True)
+    assert seen == [(previous, True)]
+    daily.write_text(
+        "## 09:00 [text]\n<!-- d-brain:entry-status: already_processed -->\nготово\n",
+        encoding="utf-8",
+    )
+    processor.run_scheduled_cycle(day, catch_up=True)
+    processor.run_scheduled_cycle(day)
+    assert seen == [(previous, True)]
+
+
+def test_pending_count_does_not_duplicate_same_task(tmp_path, monkeypatch):
+    processor = CliProcessor(tmp_path / "vault")
+    capture = {"entries": [
+        {"classification": "task", "task_content": "Позвонить"},
+        {"classification": "task", "task_content": "Позвонить"},
+    ]}
+    monkeypatch.setattr(processor, "_build_execute_prompt", lambda day: "execute")
+    monkeypatch.setattr(processor, "_exclude_changed_capture_entries", lambda *a: None)
+    monkeypatch.setattr(processor, "_claim_capture_entries", lambda *a, **k: [])
+    monkeypatch.setattr(processor, "_write_session_json", lambda *a: None)
+    monkeypatch.setattr(processor, "_normalize_saved_thoughts", lambda *a, **k: None)
+    monkeypatch.setattr(processor, "_reconcile_capture_todoist_tasks", lambda *a: None)
+    monkeypatch.setattr(processor, "_run_json_phase", lambda *a, **k: {
+        "tasks_pending": [{"content": "Позвонить"}]
+    })
+    result = processor._daily_workflow._execute(date(2026, 4, 4), capture, "")
+    assert result["entry_counts"] == {
+        "reviewed": 2, "processed": 1, "skipped": 0, "deferred": 1
+    }

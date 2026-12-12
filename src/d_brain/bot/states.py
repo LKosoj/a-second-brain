@@ -1,8 +1,11 @@
 """Bot FSM states."""
 
 import time
+from datetime import UTC, datetime
 
 from aiogram.fsm.state import State, StatesGroup
+
+from d_brain.clock import to_owner
 
 # How long /why and the brief flow keep waiting for the owner's next message.
 # Without a limit a forgotten prompt swallowed the next unrelated note.
@@ -24,6 +27,21 @@ def wait_expired(entered_at: object, *, now: float | None = None) -> bool:
         return False
     current = time.time() if now is None else now
     return current - entered_at > WAIT_STATE_TTL_SECONDS
+
+
+def do_wait_expired(entered_at: object) -> bool:
+    """The /do wait ends at ten minutes, including the boundary."""
+    return (
+        isinstance(entered_at, int | float)
+        and not isinstance(entered_at, bool)
+        and time.time() - entered_at >= WAIT_STATE_TTL_SECONDS
+    )
+
+
+def wait_deadline(entered_at: float) -> str:
+    """Owner-local date and time when a wait ends."""
+    deadline = datetime.fromtimestamp(entered_at + WAIT_STATE_TTL_SECONDS, UTC)
+    return to_owner(deadline).strftime("%d.%m %H:%M")
 
 
 class DoCommandState(StatesGroup):

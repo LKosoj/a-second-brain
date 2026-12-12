@@ -39,6 +39,7 @@ from d_brain.services.reminders import (
     mark_sent,
     parse_reminder,
     postpone_reminder,
+    postponed_due_at,
 )
 
 router = Router(name="reminders")
@@ -112,13 +113,15 @@ async def handle_reminder_text(message: Message) -> None:
     await answer_text(message, format_reminder_confirmation(record), parse_mode=None)
 
 
-def _fingerprint(record: ReminderRecord) -> str:
+def _fingerprint(record: ReminderRecord, target: datetime | None = None) -> str:
     """Short digest of the fields a button acts on.
 
     Postponing changes ``due_at``, so buttons from before the change stop
     matching and cannot hit a record that has since moved.
     """
     raw = f"{record.id}|{record.due_at.isoformat()}|{record.text}"
+    if target is not None:
+        raw += f"|{target.isoformat()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
 
 
@@ -132,10 +135,13 @@ def _render_list(
     shown = ordered[:_MAX_LISTED]
     lines = ["Ожидающие напоминания:"]
     rows: list[list[InlineKeyboardButton]] = []
+    now = _now()
     for index, record in enumerate(shown, 1):
         lines.append(f"{index}. {record.due_at:%d.%m %H:%M}: {record.text}")
         # callback_data is capped at 64 bytes: "rem:c:" + uuid (36) + ":" + 8.
         fingerprint = _fingerprint(record)
+        target = postponed_due_at(record.due_at, now)
+        postpone_fingerprint = _fingerprint(record, target)
         rows.append(
             [
                 InlineKeyboardButton(
@@ -143,8 +149,11 @@ def _render_list(
                     callback_data=f"rem:c:{record.id}:{fingerprint}",
                 ),
                 InlineKeyboardButton(
-                    text=f"⏩ На завтра {index}",
-                    callback_data=f"rem:p:{record.id}:{fingerprint}",
+                    text=(
+                        f"⏩ {'На завтра' if record.due_at <= now else '+1 день'} "
+                        f"{target:%d.%m.%Y} ({index})"
+                    ),
+                    callback_data=f"rem:p:{record.id}:{postpone_fingerprint}",
                 ),
             ]
         )
@@ -199,7 +208,10 @@ async def handle_reminder_action(query: CallbackQuery) -> None:
     try:
         pending = await _pending_for_chat(chat.id)
         record = next((r for r in pending if r.id == reminder_id), None)
-        if record is None or _fingerprint(record) != fingerprint:
+        now = _now()
+        if record is None or _fingerprint(
+            record, postponed_due_at(record.due_at, now) if action == "p" else None
+        ) != fingerprint:
             await query.answer(_STALE)
             return
 
@@ -210,9 +222,7 @@ async def handle_reminder_action(query: CallbackQuery) -> None:
             result = "Отменено" if done else _STALE
         else:
             moved = await asyncio.to_thread(
-                lambda: postpone_reminder(
-                    settings.vault_path, reminder_id, now=_now()
-                )
+                lambda: postpone_reminder(settings.vault_path, reminder_id, now=now)
             )
             result = (
                 f"Перенесено на {moved.due_at:%d.%m %H:%M}"

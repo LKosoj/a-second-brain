@@ -202,3 +202,77 @@ def test_is_pending_at_tells_cancelled_moved_and_sent_apart(tmp_path):
     assert is_pending_at(tmp_path, gone.id, due) is False
     assert is_pending_at(tmp_path, moved.id, due) is False
     assert is_pending_at(tmp_path, sent.id, due) is False
+
+
+def test_journal_preserves_unicode_line_separators_on_rewrite(tmp_path):
+    from d_brain.services.reminders import (
+        Reminder,
+        add_reminder,
+        cancel_reminder,
+        list_pending,
+    )
+
+    special = add_reminder(
+        tmp_path, 1, Reminder(due_at=NOW, text="one\u2028two\u2029three"), now=NOW
+    )
+    ordinary = add_reminder(tmp_path, 1, Reminder(due_at=NOW, text="ordinary"), now=NOW)
+    journal = tmp_path / ".session" / "reminders.jsonl"
+    with journal.open("a", encoding="utf-8") as handle:
+        handle.write("bad json\n")
+    assert [r.text for r in list_pending(tmp_path)] == [special.text, ordinary.text]
+    assert cancel_reminder(tmp_path, ordinary.id)
+    assert [r.text for r in list_pending(tmp_path)] == [special.text]
+
+
+def test_postpone_button_matches_actual_date(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from d_brain.bot.handlers import reminders as handler
+    from d_brain.services.reminders import Reminder, add_reminder
+
+    now = datetime(2026, 12, 31, 23, 30, tzinfo=ZoneInfo("Europe/Moscow"))
+    monkeypatch.setattr(handler, "_now", lambda: now)
+    future = add_reminder(
+        tmp_path,
+        1,
+        Reminder(due_at=datetime(2027, 1, 1, 2, tzinfo=now.tzinfo), text="future"),
+        now=now,
+    )
+    overdue = add_reminder(
+        tmp_path,
+        1,
+        Reminder(due_at=datetime(2026, 12, 30, 2, tzinfo=now.tzinfo), text="overdue"),
+        now=now,
+    )
+    _, keyboard = handler._render_list([future, overdue])
+    assert keyboard is not None
+    assert "На завтра 01.01.2027" in keyboard.inline_keyboard[0][1].text
+    assert "+1 день 02.01.2027" in keyboard.inline_keyboard[1][1].text
+    assert postpone_reminder(tmp_path, future.id, now=now).due_at == datetime(
+        2027, 1, 2, 2, tzinfo=now.tzinfo
+    )
+
+
+def test_postpone_button_expires_when_target_changes_at_midnight(tmp_path, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from d_brain.bot.handlers import reminders as handler
+    from d_brain.services.reminders import Reminder, add_reminder
+
+    before = datetime(2026, 12, 31, 23, 59, tzinfo=ZoneInfo("Europe/Moscow"))
+    after = before + timedelta(minutes=2)
+    record = add_reminder(
+        tmp_path, 1, Reminder(due_at=before - timedelta(days=1), text="x"), now=before
+    )
+    monkeypatch.setattr(handler, "_now", lambda: before)
+    _, old = handler._render_list([record])
+    monkeypatch.setattr(handler, "_now", lambda: after)
+    _, new = handler._render_list([record])
+    assert old is not None and new is not None
+    old_cancel, old_postpone = old.inline_keyboard[0]
+    new_cancel, new_postpone = new.inline_keyboard[0]
+    assert old_cancel.callback_data == new_cancel.callback_data
+    assert old_postpone.callback_data != new_postpone.callback_data
+    assert len(old_postpone.callback_data.encode()) <= 64

@@ -1088,7 +1088,7 @@ def test_run_daily_process_sends_scheduled_digest_when_nothing_new(
     exit_code = run_daily_process.main()
 
     assert exit_code == 0
-    assert "По результатам сегодняшнего дня ничего нового." in sent[0][0]
+    assert "За 05.04.2026 ничего нового." in sent[0][0]
     assert sent[0][1] is True
 
 
@@ -1110,12 +1110,12 @@ def test_build_scheduled_digest_keeps_periodic_cycles_when_daily_empty() -> None
         takeaways=["Nightly maintenance нашёл drift в vault."],
     )
 
-    assert "Сегодня новых записей не было." in digest
+    assert "За 05.04.2026 новых записей не было." in digest
     assert "**Ключевые выводы**" in digest
     assert "**Периодические циклы**" in digest
     assert "- Compiled Maintenance: `vault/.graph/report.md`" in digest
     assert "**Найдены проблемы**" in digest
-    assert "По результатам сегодняшнего дня ничего нового." not in digest
+    assert "За 05.04.2026 ничего нового." not in digest
 
 
 def test_build_digest_takeaways_allows_periodic_only_empty_daily(

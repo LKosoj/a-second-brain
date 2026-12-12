@@ -703,3 +703,62 @@ def test_backup_failed_publish_leaves_no_sidecars(
         service.create_snapshot(now=NOW)
 
     assert list((tmp_path / "backups").iterdir()) == []
+
+
+def test_real_gpg_public_and_secret_key_verification(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    if not shutil.which("gpg"):
+        pytest.skip("gpg unavailable")
+    secret = tmp_path / "secret"
+    public = tmp_path / "public"
+    secret.mkdir(mode=0o700)
+    public.mkdir(mode=0o700)
+    env = {**os.environ, "GNUPGHOME": str(secret)}
+    subprocess.run(
+        [
+            "gpg",
+            "--batch",
+            "--passphrase",
+            "",
+            "--quick-generate-key",
+            "Backup Test <backup@example.test>",
+            "default",
+            "default",
+            "0",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    exported = subprocess.run(
+        ["gpg", "--batch", "--export", "backup@example.test"],
+        env=env,
+        check=True,
+        capture_output=True,
+    ).stdout
+    subprocess.run(
+        ["gpg", "--batch", "--import"],
+        input=exported,
+        env={**env, "GNUPGHOME": str(public)},
+        check=True,
+        capture_output=True,
+    )
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "note.md").write_text("hello")
+    service = EncryptedVaultBackupService(
+        vault_path=vault,
+        backup_dir=tmp_path / "backups",
+        gpg_recipient="backup@example.test",
+    )
+    monkeypatch.setenv("GNUPGHOME", str(public))
+    result = service.create_snapshot()
+    assert not service.verify_latest_snapshot().decrypted
+    monkeypatch.setenv("GNUPGHOME", str(secret))
+    assert service.verify_latest_snapshot().decrypted
+    snapshot = Path(result.snapshot_path)
+    snapshot.write_bytes(snapshot.read_bytes() + b"corrupt")
+    with pytest.raises(VaultBackupVerifyError, match="SHA-256"):
+        service.verify_latest_snapshot()

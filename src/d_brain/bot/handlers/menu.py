@@ -53,7 +53,7 @@ from d_brain.bot.replies import (
     edit_rich_text,
     edit_text,
 )
-from d_brain.bot.states import wait_expired, wait_started_at
+from d_brain.bot.states import wait_deadline, wait_expired, wait_started_at
 from d_brain.bot.vault_busy import (
     VAULT_LOCK_WAIT_SECONDS,
     VaultBusyError,
@@ -981,9 +981,10 @@ async def _handle_goal_callback(ctx: _CallbackContext) -> bool:
 
     if data == "menu:goaledit":
         await ctx.query.answer()
+        entered_at = wait_started_at()
         await ctx.state.update_data(
             menu_message_id=ctx.message_id,
-            goal_entered_at=wait_started_at(),
+            goal_entered_at=entered_at,
         )
         await ctx.state.set_state(GoalEditState.waiting_for_text)
         await render_input(
@@ -996,6 +997,7 @@ async def _handle_goal_callback(ctx: _CallbackContext) -> bool:
             text=(
                 "**Обновить цель недели (ONE Big Thing)**\n\n"
                 "Отправь новым сообщением формулировку главной цели недели.\n"
+                f"Жду до {wait_deadline(entered_at)} по твоему времени.\n"
                 "Для отмены нажми «Назад» или отправь `-`."
             ),
         )

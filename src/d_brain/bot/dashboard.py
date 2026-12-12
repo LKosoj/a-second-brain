@@ -4,9 +4,10 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from html import escape
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -38,6 +39,10 @@ from d_brain.services.decisions_queue import (
     partition_queue_items,
     queue_item_fingerprint,
     queue_kind_label,
+)
+from d_brain.services.entry_status import (
+    ENTRY_STATUS_ALREADY_PROCESSED,
+    parse_daily_entry_statuses,
 )
 from d_brain.services.file_browser import (
     TELEGRAM_MAX_DOCUMENT_BYTES,
@@ -521,7 +526,13 @@ def build_home_text(vault_path: Path | str, user_id: int) -> str:
     return "\n".join(parts)
 
 
-def build_stats_text(vault_path: Path | str, user_id: int) -> str:
+def build_stats_text(
+    vault_path: Path | str,
+    user_id: int,
+    *,
+    backup_dir: Path | None = None,
+    backup_enabled: bool = False,
+) -> str:
     """Build a detailed stats view for command and dashboard screens."""
     stats = _collect_usage_stats(vault_path, user_id)
     today = owner_today().isoformat()
@@ -541,7 +552,54 @@ def build_stats_text(vault_path: Path | str, user_id: int) -> str:
         ]
     )
     lines.extend(_format_counts(stats["week_counts"]))
+    pending = _pending_daily_count(Path(vault_path), today)
+    lines.extend(["", f"Не обработано за прошлые дни: **{pending}**"])
+    lines.append(
+        f"Последняя резервная копия: {_backup_status(backup_dir, backup_enabled)}"
+    )
     return "\n".join(lines)
+
+
+def _pending_daily_count(vault_path: Path, today: str) -> int:
+    count = 0
+    for path in (vault_path / "daily").glob("????-??-??.md"):
+        try:
+            day = date.fromisoformat(path.stem)
+        except ValueError:
+            continue
+        if day.isoformat() >= today:
+            continue
+        entries = parse_daily_entry_statuses(path.read_text(encoding="utf-8"))
+        count += sum(
+            entry.entry_type != "d-brain"
+            and ENTRY_STATUS_ALREADY_PROCESSED not in entry.statuses
+            for entry in entries
+        )
+    return count
+
+
+def _backup_status(backup_dir: Path | None, enabled: bool) -> str:
+    if not enabled:
+        return "отключено"
+    if backup_dir is None:
+        return "сведения недоступны"
+    try:
+        with os.scandir(backup_dir) as entries:
+            snapshots = [
+                entry.stat().st_mtime
+                for entry in entries
+                if entry.name.startswith("vault-")
+                and entry.name.endswith(".tar.gz.gpg")
+                and entry.is_file()
+            ]
+        if not snapshots:
+            return "нет копий"
+        latest = max(snapshots)
+        return to_owner(datetime.fromtimestamp(latest, UTC)).strftime("%d.%m.%Y %H:%M")
+    except FileNotFoundError:
+        return "нет копий"
+    except OSError:
+        return "сведения недоступны"
 
 
 def build_home_keyboard() -> InlineKeyboardMarkup:
@@ -1154,13 +1212,22 @@ async def render_stats(
     notice: str | None = None,
 ) -> None:
     """Render the stats dashboard screen."""
+    from d_brain.config import get_settings
+
+    settings = get_settings()
     session = get_dashboard_session(chat_id, vault_path=vault_path)
     session.current_screen = "stats"
     await render_dashboard(
         bot,
         chat_id=chat_id,
         session=session,
-        text=build_stats_text(vault_path, user_id or chat_id),
+        text=await asyncio.to_thread(
+            build_stats_text,
+            vault_path,
+            user_id or chat_id,
+            backup_dir=settings.vault_backup_dir,
+            backup_enabled=bool(settings.vault_backup_gpg_recipient),
+        ),
         keyboard=build_stats_keyboard(),
         preferred_message_id=preferred_message_id,
         notice=notice,

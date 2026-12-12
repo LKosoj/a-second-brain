@@ -2216,6 +2216,7 @@ class CliProcessor:
         *,
         day: date,
         capture_data: dict[str, Any],
+        snapshot: str | None = None,
     ) -> None:
         """Apply deterministic entry-status rules before execute sees capture.json."""
         entries = capture_data.get("entries")
@@ -2226,7 +2227,9 @@ class CliProcessor:
         if not daily_file.exists():
             return
 
-        raw_entries = parse_daily_entry_statuses(daily_file.read_text(encoding="utf-8"))
+        raw_entries = parse_daily_entry_statuses(
+            snapshot if snapshot is not None else daily_file.read_text(encoding="utf-8")
+        )
         changed = False
         entry_to_raw = self._match_capture_entries_to_raw(entries, raw_entries)
 
@@ -2293,10 +2296,53 @@ class CliProcessor:
                 next_raw_index += 1
         return entry_to_raw
 
+    def _exclude_changed_capture_entries(
+        self, day: date, capture_data: dict[str, Any], snapshot: str
+    ) -> None:
+        entries = capture_data.get("entries")
+        if not isinstance(entries, list):
+            return
+        raw = parse_daily_entry_statuses(snapshot)
+        digests = daily_entry_digests(snapshot)
+        path = self._get_daily_file(day)
+        current = path.read_text(encoding="utf-8") if path.exists() else ""
+        current_raw = parse_daily_entry_statuses(current)
+        current_digests = daily_entry_digests(current)
+        available = Counter(
+            (entry.time, entry.entry_type, digest)
+            for entry, digest in zip(current_raw, current_digests, strict=True)
+        )
+        matches = self._match_capture_entries_to_raw(entries, raw)
+        for position, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                continue
+            index = matches.get(position)
+            key = (
+                None
+                if index is None
+                else (raw[index].time, raw[index].entry_type, digests[index])
+            )
+            if (
+                index is not None
+                and key is not None
+                and available[key]
+                and "voice_unrecognized" not in raw[index].statuses
+            ):
+                available[key] -= 1
+                continue
+            entry["classification"] = "skip"
+            entry["skip_reason"] = "entry_changed_or_unrecognized"
+            for field in tuple(entry):
+                if str(field).startswith("task_"):
+                    entry.pop(field, None)
+        self._recompute_capture_stats(capture_data)
+
     def _claim_capture_entries(
         self,
         day: date,
         capture_data: dict[str, Any],
+        *,
+        snapshot: str | None = None,
     ) -> list[tuple[str, str, str]]:
         """Fingerprint the daily blocks CAPTURE actually looked at.
 
@@ -2310,7 +2356,9 @@ class CliProcessor:
         daily_file = self._get_daily_file(day)
         if not daily_file.exists():
             return []
-        content = daily_file.read_text(encoding="utf-8")
+        content = (
+            snapshot if snapshot is not None else daily_file.read_text(encoding="utf-8")
+        )
         raw_entries = parse_daily_entry_statuses(content)
         digests = daily_entry_digests(content)
         claimed: list[tuple[str, str, str]] = []
@@ -2318,7 +2366,7 @@ class CliProcessor:
             self._match_capture_entries_to_raw(entries, raw_entries).values()
         ):
             raw = raw_entries[raw_index]
-            if raw.entry_type == "d-brain":
+            if raw.entry_type == "d-brain" or "voice_unrecognized" in raw.statuses:
                 continue
             claimed.append((raw.time, raw.entry_type, digests[raw_index]))
         return claimed
@@ -4985,7 +5033,9 @@ vault answer artifacts, such as matplotlib charts, is allowed.
             refresh_qmd=refresh_qmd,
         )
 
-    def run_scheduled_cycle(self, day: date | None = None) -> dict[str, Any]:
+    def run_scheduled_cycle(
+        self, day: date | None = None, *, catch_up: bool = False
+    ) -> dict[str, Any]:
         """Run the full scheduled stack: daily plus any due periodic reviews."""
         try:
             with self._scheduled_process_lock():
@@ -4996,7 +5046,28 @@ vault answer artifacts, such as matplotlib charts, is allowed.
                 # the shell/network-denying backend flags.
                 self._restricted_mode = True
                 try:
-                    return self._run_scheduled_cycle_locked(day)
+                    previous_result = None
+                    previous_day = (day or owner_today()) - timedelta(days=1)
+                    if catch_up and self._daily_has_processable_entries(
+                        self._get_daily_file(previous_day)
+                    ):
+                        previous_result = self.process_daily(
+                            previous_day, mode=SCHEDULED_MODE
+                        )
+                    result = self._run_scheduled_cycle_locked(day)
+                    if previous_result is not None:
+                        result["previous_daily"] = previous_result
+                        if "error" in previous_result:
+                            result["previous_daily_error"] = (
+                                f"{previous_day}: {previous_result['error']}"
+                            )
+                        else:
+                            report = str(previous_result.get("report", ""))
+                            if report:
+                                result["report"] = (
+                                    report + "\n\n" + str(result.get("report", ""))
+                                )
+                    return result
                 finally:
                     self._scheduled_cycle_lock_held = False
                     self._restricted_mode = False

@@ -53,6 +53,7 @@ class FindSearchResult:
     hits: tuple[FindHit, ...]
     total: int
     limited: bool
+    partial: bool = False
 
 
 def normalize_query(raw: str) -> str:
@@ -375,9 +376,10 @@ def search_in_vault(
     fresh_hits = _search_fresh_daily(vault_path, query, exclude=seen)
     if qmd_error is not None:
         if fresh_hits:
-            limited = len(fresh_hits) >= limit
+            limited = len(fresh_hits) > limit
             return FindSearchResult(
-                tuple(fresh_hits[:limit]), min(len(fresh_hits), limit), limited
+                tuple(fresh_hits[:limit]), min(len(fresh_hits), limit),
+                limited, partial=True,
             )
         raise qmd_error
 
@@ -386,7 +388,7 @@ def search_in_vault(
         combined = hits[:keep_qmd] + fresh_hits
     else:
         combined = hits + fresh_hits
-    limited = len(hits) + len(fresh_hits) >= limit
+    limited = len(hits) + len(fresh_hits) > limit
     return FindSearchResult(tuple(combined[:limit]), min(len(combined), limit), limited)
 
 

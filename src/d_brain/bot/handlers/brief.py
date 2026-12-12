@@ -21,7 +21,12 @@ from aiogram.types import Message
 
 from d_brain.bot.dashboard import render_input, render_section
 from d_brain.bot.replies import answer_rich_text, answer_text
-from d_brain.bot.states import BriefCommandState, wait_expired, wait_started_at
+from d_brain.bot.states import (
+    BriefCommandState,
+    wait_deadline,
+    wait_expired,
+    wait_started_at,
+)
 from d_brain.bot.vault_busy import VaultBusyError, run_with_vault_lock
 from d_brain.bot.voice_input import pick_voice_media
 from d_brain.clock import owner_today
@@ -57,7 +62,8 @@ async def start_brief_flow(
     """Prompt for the brief's target query after a type button was tapped."""
     if brief_type not in BRIEF_TYPES:
         raise ValueError(f"unknown brief type: {brief_type!r}")
-    await state.update_data(brief_type=brief_type, brief_entered_at=wait_started_at())
+    entered_at = wait_started_at()
+    await state.update_data(brief_type=brief_type, brief_entered_at=entered_at)
     await state.set_state(BriefCommandState.waiting_for_query)
     label = _BRIEF_TYPE_LABELS[brief_type]
     if menu_message_id is not None:
@@ -68,6 +74,7 @@ async def start_brief_flow(
             text=(
                 f"**Справка по {label}**\n\n"
                 "Отправь текстом или голосом название или вопрос.\n"
+                f"Жду до {wait_deadline(entered_at)} по твоему времени.\n"
                 "Для отмены нажми «Назад» или отправь `-`."
             ),
             vault_path=_optional_vault_path(),

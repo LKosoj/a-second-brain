@@ -436,12 +436,14 @@ def _stub(monkeypatch, vault: Path, hits=None, exc=None):  # noqa: ANN001, ANN20
         calls.append(query)  # type: ignore[arg-type]
         if exc is not None:
             raise exc
-        return hits or []
+        from d_brain.services.vault_find import FindSearchResult
+
+        return FindSearchResult(tuple(hits or []), len(hits or []), False)
 
     monkeypatch.setattr(
         find_handler, "get_settings", lambda: SimpleNamespace(vault_path=str(vault))
     )
-    monkeypatch.setattr(find_handler, "find_in_vault", fake_find)
+    monkeypatch.setattr(find_handler, "search_in_vault", fake_find)
     return calls
 
 
@@ -787,3 +789,46 @@ async def test_open_stale_answer_tolerates_expired_callback(vault, monkeypatch) 
 
     query = Expired("find:open:abcd:0", FakeMessage())
     await find_handler.handle_find_open(query, FakeState(), FakeBot())
+
+
+def test_search_metadata_distinguishes_five_from_more(vault, monkeypatch):
+    from d_brain.services import vault_find
+
+    hits = [FindHit(f"notes/{i}.md", str(i), "") for i in range(6)]
+    monkeypatch.setattr(vault_find, "_search_fresh_daily", lambda *a, **k: [])
+    monkeypatch.setattr(
+        vault_find, "_search_qmd_hits", lambda *a, **k: (hits[:5], set())
+    )
+    assert vault_find.search_in_vault(vault, "q").limited is False
+    monkeypatch.setattr(vault_find, "_search_qmd_hits", lambda *a, **k: (hits, set()))
+    result = vault_find.search_in_vault(vault, "q")
+    assert result.limited is True
+    assert list(result.hits) == hits[:5]
+
+
+def test_search_marks_fresh_only_results_as_partial(vault, monkeypatch):
+    from d_brain.services import vault_find
+
+    fresh = FindHit("daily/2026-01-01.md", "День", "текст")
+    def unavailable(*args, **kwargs):
+        raise vault_find.FindUnavailable()
+
+    monkeypatch.setattr(vault_find, "_search_qmd_hits", unavailable)
+    monkeypatch.setattr(vault_find, "_search_fresh_daily", lambda *a, **k: [fresh])
+    result = vault_find.search_in_vault(vault, "q")
+    assert result.partial is True
+    assert result.hits == (fresh,)
+
+
+async def test_partial_search_warning_keeps_result_buttons(vault, monkeypatch):
+    from d_brain.services.vault_find import FindSearchResult
+
+    _stub(monkeypatch, vault)
+    monkeypatch.setattr(
+        find_handler, "search_in_vault",
+        lambda *args: FindSearchResult(tuple(HITS), 2, False, partial=True),
+    )
+    message, state = FakeMessage(), FakeState()
+    await find_handler.process_find_request(message, "тема", state)
+    assert "только за сегодня и вчера" in message.answers[-1][0]
+    assert state.data["find_results"] == [hit.rel_path for hit in HITS]
