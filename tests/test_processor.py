@@ -116,7 +116,9 @@ def test_execute_counts_reviewed_separately_from_processed_when_task_is_pending(
     monkeypatch.setattr(
         processor,
         "_run_json_phase",
-        lambda *args, **kwargs: {"tasks_created": [], "thoughts_saved": []},
+        lambda *args, **kwargs: {
+            "tasks_created": [], "thoughts_saved": [], "crm_updated": []
+        },
     )
     monkeypatch.setattr(
         processor,
@@ -1418,6 +1420,7 @@ def test_process_daily_scheduled_persists_phase_files_and_runs_maintenance(
                 {
                     "tasks_created": [{"id": "1", "content": "Send follow-up"}],
                     "thoughts_saved": [],
+                    "crm_updated": [],
                 },
                 ensure_ascii=False,
             ),
@@ -3317,7 +3320,8 @@ def test_pending_count_does_not_duplicate_same_task(tmp_path, monkeypatch):
     monkeypatch.setattr(processor, "_normalize_saved_thoughts", lambda *a, **k: None)
     monkeypatch.setattr(processor, "_reconcile_capture_todoist_tasks", lambda *a: None)
     monkeypatch.setattr(processor, "_run_json_phase", lambda *a, **k: {
-        "tasks_pending": [{"content": "Позвонить"}]
+        "tasks_pending": [{"content": "Позвонить"}],
+        "tasks_created": [], "thoughts_saved": [], "crm_updated": []
     })
     result = processor._daily_workflow._execute(date(2026, 4, 4), capture, "")
     assert result["entry_counts"] == {
@@ -3497,3 +3501,26 @@ def test_previous_day_report_reflects_retry(tmp_path, monkeypatch):
     assert "Вчерашний отчёт" in report
     assert "составлен до повторной отправки" in report
     assert "Создано задач: 0; осталось в очереди: 0; не подтверждено: 1" in report
+
+
+def test_capture_reconcile_requires_matching_confirmed_task(tmp_path, monkeypatch):
+    processor = CliProcessor(tmp_path / "vault", todoist_api_key="token")
+    sent = []
+    monkeypatch.setattr(
+        processor, "_create_todoist_tasks", lambda tasks, **kw: sent.extend(tasks) or []
+    )
+    capture = {"entries": [{"classification": "task", "task_content": "Встреча",
+                           "task_due": "2026-12-15", "entities": ["Проект А"]}]}
+    result = {"tasks_created": [{"content": "Встреча"}]}
+    processor._reconcile_capture_todoist_tasks(capture, result)
+    assert len(sent) == 1
+    assert result["tasks_created"] == []
+    sent.clear()
+    result = {"tasks_created": [{"id": "1", "content": "Встреча",
+                                 "due_hint": "2026-12-16", "project_hint": "Проект А"}]}
+    processor._reconcile_capture_todoist_tasks(capture, result)
+    assert len(sent) == 1
+    sent.clear()
+    result["tasks_created"][0]["due_hint"] = "2026-12-15"
+    processor._reconcile_capture_todoist_tasks(capture, result)
+    assert sent == []

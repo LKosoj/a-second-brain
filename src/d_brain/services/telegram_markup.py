@@ -75,6 +75,14 @@ def _extract_markdown_links(text: str) -> list[tuple[int, int, str, str]]:
         close = value.find("](", start + 1)
         if close < 0:
             break
+        stack: list[int] = []
+        for offset in range(start, close + 1):
+            if value[offset] == "[":
+                stack.append(offset)
+            elif value[offset] == "]" and stack:
+                if offset == close:
+                    start = stack[-1]
+                stack.pop()
         href_start = close + 2
         position = href_start
         depth = 0

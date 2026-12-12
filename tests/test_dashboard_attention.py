@@ -26,8 +26,8 @@ def test_attention_counts_distinguish_voice_from_old_entries(tmp_path):
     assert counts == {"todoist": 1, "voice": 2, "daily": 1}
     assert len(dashboard._attention_lines(counts)) == 3
     assert any(
-        b.text == "Подробнее"
-        for row in dashboard.build_home_keyboard(attention=True).inline_keyboard
+        b.text == "Очередь Todoist: 1"
+        for row in dashboard.build_home_keyboard(attention=counts).inline_keyboard
         for b in row
     )
     assert not dashboard._attention_lines(
@@ -126,3 +126,37 @@ async def test_goal_input_is_last_when_calendar_render_is_delayed(
     await asyncio.gather(task, goal)
     assert len(shown) == 2
     assert shown[-1] == "Ввод цели"
+
+
+def test_home_attention_buttons_and_return():
+    counts = {"voice": 2, "daily": 0, "todoist": None}
+    keyboard = dashboard.build_home_keyboard(attention=counts)
+    buttons = [b for row in keyboard.inline_keyboard for b in row]
+    assert any(b.callback_data == "menu:attentionhome:voice:0" for b in buttons)
+    assert not any(b.callback_data == "menu:attentionhome:daily:0" for b in buttons)
+    assert not any(b.callback_data == "menu:attentionhome:todoist:0" for b in buttons)
+    home = dashboard.build_attention_keyboard([], "voice", 0, 0, home=True)
+    stats = dashboard.build_attention_keyboard([], "voice", 0, 0)
+    assert home.inline_keyboard[-1][0].callback_data == "menu:home"
+    assert stats.inline_keyboard[-1][0].callback_data == "menu:stats"
+
+
+def test_home_tasks_show_loaded_counts_and_refresh(tmp_path):
+    from datetime import UTC, datetime
+
+    from d_brain.services.todoist_tasks import TodoistTask
+
+    session = dashboard.get_dashboard_session(812345)
+    session.task_loaded_at = datetime(2026, 12, 12, 9, 0, tzinfo=UTC)
+    session.task_items = [TodoistTask(id="1", content="A", due="2000-01-01")]
+    text = dashboard.build_home_text(tmp_path, 812345)
+    assert "Задачи: **1**, просрочено: **1**" in text
+    assert "12.12.2026 09:00" in text
+    buttons = dashboard.build_home_keyboard(tasks_loaded=True).inline_keyboard
+    assert any(b.text == "🔄 Обновить задачи" and b.callback_data == "menu:tasks"
+               for row in buttons for b in row)
+    session.task_items = []
+    text = dashboard.build_home_text(tmp_path, 812345)
+    assert "Задачи: **0**, просрочено: **0**" in text
+    session.task_loaded_at = None
+    assert "Задачи: **0**" not in dashboard.build_home_text(tmp_path, 812345)

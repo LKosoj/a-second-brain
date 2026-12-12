@@ -936,3 +936,30 @@ def test_doctor_calendar_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
 
     assert "[OK] Calendar is configured" in rendered
     assert "SECRET123" not in rendered
+
+
+def test_calendar_partial_limits_and_brief(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event = ('BEGIN:VEVENT\r\nDTSTART:20261026T070000Z\r\n'
+             'SUMMARY:Meeting\r\nEND:VEVENT\r\n')
+    text = _wrap(event * 2001)
+    events, partial = calendar_ics._parse_ics_result(text, DAY, MOSCOW)
+    assert len(events) == 2000
+    assert partial
+    assert not calendar_ics._parse_ics_result(_wrap(event * 2000), DAY, MOSCOW)[1]
+    earlier = event.replace('20261026', '20261025')
+    events, partial = calendar_ics._parse_ics_result(
+        _wrap(earlier * 2000 + event), DAY, MOSCOW
+    )
+    assert events == [] and partial
+    ticks = iter([0.0, 6.0])
+    monkeypatch.setattr(calendar_ics, '_monotonic', lambda: next(ticks))
+    assert calendar_ics._parse_ics_result(_wrap(event), DAY, MOSCOW) == ([], True)
+    brief = build_morning_brief(
+        tmp_path, DAY, meetings=['- Встреча'],
+        calendar_error='partial', todoist_error=True,
+    )
+    assert 'Встреча' in brief and 'проверен частично' in brief
+    assert 'не удалось проверить задачи' in brief
+    assert 'Сегодня без хвостов' not in brief

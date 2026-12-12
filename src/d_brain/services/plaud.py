@@ -1085,7 +1085,8 @@ class PlaudSyncService:
         if (
             recording_state.get("content_hash") == detail_hash
             and recording_state.get("status") == "imported"
-            and not recording_state.get("owner_eval_pending")
+            and (not recording_state.get("owner_eval_pending")
+                 or recording_state.get("todoist_pending_fingerprint"))
             and recording_state.get("source_url") == source.url
             and recording_state.get("source_ref") == source.ref
         ):
@@ -1147,6 +1148,18 @@ class PlaudSyncService:
                     ),
                     error_context="PLAUD classification output",
                 )
+                if (not isinstance(verdict.get("todoist_create"), bool)
+                        or not isinstance(verdict.get("tasks"), list)
+                        or verdict.get("owner_confidence") not in {
+                            "high", "medium", "low", "none"
+                        }
+                        or (verdict.get("todoist_create") is False
+                            and bool(verdict.get("tasks")))
+                        or (verdict.get("todoist_create") is True and (
+                            verdict.get("owner_confidence") != "high"
+                            or not self._normalize_tasks(verdict)
+                        ))):
+                    raise ValueError("Incomplete PLAUD classification")
             except Exception as exc:
                 classification_failed = True
                 classification_error = str(exc)
@@ -1323,6 +1336,9 @@ class PlaudSyncService:
             and not created_task_ids
         )
         if pending_tasks_fp:
+            owner_eval_pending = True
+        elif (todoist_create and owner_confidence == "high" and tasks
+              and not self.todoist_api_key and not task_already_created):
             owner_eval_pending = True
         elif task_creation_requested and (task_already_created or created_task_ids):
             owner_eval_pending = False

@@ -351,7 +351,7 @@ async def handle_goal_input(message: Message, state: FSMContext) -> None:
 async def _handle_core_callback(ctx: _CallbackContext) -> bool:
     """Handle home, sections, tasks, stats, processing, /do, vaultmap, close."""
     data = ctx.data
-    if data.startswith("menu:attention:"):
+    if data.startswith(("menu:attention:", "menu:attentionhome:")):
         parts = data.split(":")
         if len(parts) != 4 or parts[2] not in {"voice", "daily", "todoist"}:
             await ctx.query.answer("Неизвестный раздел.")
@@ -393,7 +393,9 @@ async def _handle_core_callback(ctx: _CallbackContext) -> bool:
             await render_dashboard(
                 ctx.bot, chat_id=ctx.chat_id, session=ctx.session,
                 text=f"**{title}**\n\n" + "\n".join(lines),
-                keyboard=build_attention_keyboard(rows, kind, page, total),
+                keyboard=build_attention_keyboard(
+                    rows, kind, page, total, home=parts[1] == "attentionhome"
+                ),
                 preferred_message_id=ctx.message_id,
             )
         except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
@@ -902,6 +904,23 @@ async def _handle_weekly_callback(ctx: _CallbackContext) -> bool:
             vault_path=ctx.settings.vault_path,
             preferred_message_id=ctx.message_id,
         )
+        return True
+
+    if data.startswith("menu:weeklyopen:"):
+        fingerprint = data.removeprefix("menu:weeklyopen:")
+        review = ctx.session.weekly_review
+        if (review is None or review.review_pick is None
+                or page_fingerprint(review.review_pick[0]) != fingerprint):
+            await ctx.query.answer(_WEEKLY_REVIEW_STALE_MESSAGE, show_alert=True)
+            return True
+        path = await asyncio.to_thread(
+            resolve_findable_file, ctx.settings.vault_path, review.review_pick[0]
+        )
+        if path is None:
+            await ctx.query.answer("Страница недоступна.", show_alert=True)
+            return True
+        await ctx.query.answer()
+        await ctx.bot.send_document(chat_id=ctx.chat_id, document=FSInputFile(path))
         return True
 
     if data.startswith("menu:weeklyreview:"):

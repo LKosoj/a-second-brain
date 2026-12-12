@@ -199,6 +199,7 @@ async def show_tasks(
     session.task_busy = True
     session.current_screen = "tasks"
     session.task_items = []
+    session.task_loaded_at = None
     session.task_page = 0
     back = InlineKeyboardMarkup(
         inline_keyboard=[

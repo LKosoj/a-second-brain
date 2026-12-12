@@ -39,7 +39,8 @@ def test_missing_task_is_not_marked_and_can_be_reprocessed(
     monkeypatch.setattr(
         processor,
         "_run_json_phase",
-        lambda *a, **k: {"tasks_created": [{"content": "Вторая"}]},
+        lambda *a, **k: {"tasks_created": [{"id": "1", "content": "Вторая"}],
+                         "thoughts_saved": [], "crm_updated": []},
     )
     monkeypatch.setattr(processor, "_normalize_saved_thoughts", lambda *a, **k: None)
     result = processor._daily_workflow._execute(day, capture, snapshot)
@@ -67,7 +68,10 @@ def test_missing_task_is_not_marked_and_can_be_reprocessed(
     monkeypatch.setattr(
         processor, "_create_todoist_tasks", lambda tasks, **kw: sent.extend(tasks) or []
     )
-    monkeypatch.setattr(processor, "_run_json_phase", lambda *a, **k: {})
+    monkeypatch.setattr(
+        processor, "_run_json_phase",
+        lambda *a, **k: {"tasks_created": [], "thoughts_saved": [], "crm_updated": []},
+    )
     snapshot = daily.read_text()
     processor._apply_entry_status_guardrails(
         day=day, capture_data=retry, snapshot=snapshot

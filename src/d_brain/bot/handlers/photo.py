@@ -471,6 +471,14 @@ async def handle_photo(message: Message, bot: Bot) -> None:
     storage = VaultStorage(settings.vault_path, settings.content_language)
     media_group_id = message.media_group_id
 
+    pending = None
+    if not media_group_id:
+        from d_brain.bot.handlers.text import PendingCapture, pending_captures
+
+        key = (message.chat.id, message.message_id)
+        pending = PendingCapture(done=asyncio.Event())
+        pending_captures[key] = pending
+
     if media_group_id:
         # Register this photo's arrival -- and (re)start the settle timer --
         # before the slow _save_photo() analysis runs below, not after. AI
@@ -489,6 +497,7 @@ async def handle_photo(message: Message, bot: Bot) -> None:
                 _flush_album(media_group_id, message, storage)
             )
 
+    entry = None
     try:
         entry = await _save_photo(message, bot)
         _log_photo_session(message, entry)
@@ -522,14 +531,20 @@ async def handle_photo(message: Message, bot: Bot) -> None:
 
         await _append_photo_daily(storage, entry)
 
-        reply = "📷 ✓ Сохранено"
-        link_summary_message = format_link_summary_message(
-            list(entry.link_summaries),
-            language=entry.content_language,
-            youtube_urls=set(entry.youtube_urls),
+        reply = (
+            "📷 ✓ Фото с подписью сохранено в дневник" if entry.caption
+            else "📷 ✓ Фото без подписи сохранено в дневник"
         )
-        if link_summary_message:
-            reply += "\n\n" + link_summary_message
+        try:
+            link_summary_message = format_link_summary_message(
+                list(entry.link_summaries),
+                language=entry.content_language,
+                youtube_urls=set(entry.youtube_urls),
+            )
+            if link_summary_message:
+                reply += "\n\n" + link_summary_message
+        except Exception:
+            logger.exception("Failed to format photo link summary")
 
         # Guarded on its own so it cannot reach the handler below (code
         # review): the attachment and the daily entry are already written, so
@@ -546,10 +561,15 @@ async def handle_photo(message: Message, bot: Bot) -> None:
         logger.exception("Error processing photo")
         await answer_text(
             message,
-            "Не удалось сохранить фото, подробности в логе.",
+            ("Фото сохранено, но не удалось записать его в дневник."
+             if entry is not None and not media_group_id
+             else "Не удалось подтвердить сохранение фото, подробности в логе."),
             parse_mode=None,
         )
     finally:
+        if pending is not None:
+            pending.done.set()
+            pending_captures.pop(key, None)
         # Release this photo's slot in _album_pending exactly once, whether
         # the save succeeded or failed (code review): decrementing in both
         # the success branch above and the except branch double-counted it

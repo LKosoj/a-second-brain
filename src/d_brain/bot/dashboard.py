@@ -544,11 +544,13 @@ def build_home_text(
     if reminders:
         parts.extend(["", "**Напоминания сегодня:**", *reminders])
     session = _SESSIONS.get(chat_id or user_id)
-    if session and session.task_items:
-        count = sum(not task.completed for task in session.task_items)
+    if session and session.task_loaded_at is not None:
+        pending = [task for task in session.task_items if not task.completed]
+        now = datetime.now(session.task_loaded_at.tzinfo)
+        overdue = sum(task.overdue(now) for task in pending)
         parts.extend([
-            "", f"Задачи: **{count}** (последний загруженный список, "
-            "включая просроченные)",
+            "", f"Задачи: **{len(pending)}**, просрочено: **{overdue}**. "
+            f"Обновлено: {session.task_loaded_at:%d.%m.%Y %H:%M}",
         ])
     parts.extend(["", "Выбери, что сделать."])
     return "\n".join(parts)
@@ -731,14 +733,22 @@ def _backup_status(backup_dir: Path | None, enabled: bool) -> str:
         return "сведения недоступны"
 
 
-def build_home_keyboard(*, attention: bool = False) -> InlineKeyboardMarkup:
+def build_home_keyboard(
+    *, attention: dict[str, int | None] | None = None, tasks_loaded: bool = False
+) -> InlineKeyboardMarkup:
     """Build the main inline dashboard keyboard."""
     return _keyboard(
         [
             [("✨ Поручение", "menu:do"), ("🔎 Поиск", "menu:find")],
             [("📖 Дневник", "menu:today"), ("⏰ Напоминания", "menu:reminders")],
-            [("📋 Итоги дня", "menu:summaries"), ("☑ Дела на сегодня", "menu:tasks")],
-            *([[("Подробнее", "menu:stats")]] if attention else []),
+            [("📋 Итоги дня", "menu:summaries"),
+             ("🔄 Обновить задачи" if tasks_loaded else "☑ Дела на сегодня",
+              "menu:tasks")],
+            *[[(f"{label}: {attention[key]}", f"menu:attentionhome:{key}:0")]
+              for key, label in (("voice", "Нераспознанные голосовые"),
+                                 ("daily", "Необработанные записи"),
+                                 ("todoist", "Очередь Todoist"))
+              if attention and attention.get(key)],
             [("⋯ Ещё", "menu:more")],
             [("Закрыть меню", "menu:close")],
         ]
@@ -854,16 +864,18 @@ def build_stats_keyboard(
 
 def build_attention_keyboard(
     rows: list[tuple[str, str]], kind: str, page: int, total: int,
+    *, home: bool = False,
 ) -> InlineKeyboardMarkup:
     keyboard = [[row] for row in rows]
+    prefix = "attentionhome" if home else "attention"
     nav = []
     if page:
-        nav.append(("←", f"menu:attention:{kind}:{page - 1}"))
+        nav.append(("←", f"menu:{prefix}:{kind}:{page - 1}"))
     if (page + 1) * 10 < total:
-        nav.append(("→", f"menu:attention:{kind}:{page + 1}"))
+        nav.append(("→", f"menu:{prefix}:{kind}:{page + 1}"))
     if nav:
         keyboard.append(nav)
-    keyboard.append([("Назад", "menu:stats")])
+    keyboard.append([("Назад", "menu:home" if home else "menu:stats")])
     return _keyboard(keyboard)
 
 
@@ -1363,7 +1375,9 @@ async def render_home(
             chat_id=chat_id,
             session=session,
             text=home_text,
-            keyboard=build_home_keyboard(attention=bool(_attention_lines(attention))),
+            keyboard=build_home_keyboard(
+                attention=attention, tasks_loaded=session.task_loaded_at is not None
+            ),
             preferred_message_id=preferred_message_id,
             notice=notice,
         )
@@ -1680,6 +1694,7 @@ def build_weekly_review_keyboard(review: WeeklyReview) -> InlineKeyboardMarkup:
     if review.review_pick is not None:
         rel_path, _title = review.review_pick
         fingerprint = page_fingerprint(rel_path)
+        rows.append([("📄 Открыть страницу", f"menu:weeklyopen:{fingerprint}")])
         rows.append(
             [("✅ Подтвердить просмотр", f"menu:weeklyreview:{fingerprint}")]
         )

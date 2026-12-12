@@ -120,10 +120,10 @@ async def _save_unrecognized(
     logger.warning("Voice message saved as unrecognized audio: %s", relative)
     reply = (
         "Распознавание голоса не настроено (нет DEEPGRAM_API_KEY). "
-        "Аудио сохранено в daily, распознаю после настройки."
+        "Аудио сохранено в дневник без расшифровки; распознаю после настройки."
         if not settings.deepgram_api_key
         else "Не удалось распознать аудио. "
-        "Сохранил запись в daily, повторю распознавание ночью."
+        "Аудио сохранено в дневник без расшифровки; повторю распознавание ночью."
     )
     # The entry is already on disk: a failed reply must not read as "lost".
     try:

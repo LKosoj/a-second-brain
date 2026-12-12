@@ -177,22 +177,26 @@ def build_find_text(
 
 
 def build_find_keyboard(
-    count: int, token: str, *, page: int = 0, total: int | None = None
+    hits: list[FindHit], token: str, *, page: int = 0, total: int | None = None
 ) -> InlineKeyboardMarkup:
     """Build file buttons and navigation for one page."""
     offset = page * 5
-    rows = [[
-        InlineKeyboardButton(
-            text=f"📄 {index + 1}", callback_data=f"find:open:{token}:{index}"
-        )
-        for index in range(offset, offset + count)
-    ]]
+    rows = [
+        [InlineKeyboardButton(
+            text=f"📄 {index + 1}. " + (
+                " ".join(_TITLE_MARKUP_RE.sub("", _safe_text(hit.title)).split())
+                or "Без названия"
+            )[:40],
+            callback_data=f"find:open:{token}:{index}",
+        )]
+        for index, hit in enumerate(hits, start=offset)
+    ]
     navigation = []
     if page:
         navigation.append(InlineKeyboardButton(
             text="← Назад", callback_data=f"find:page:{token}:{page - 1}"
         ))
-    if total is not None and offset + count < total:
+    if total is not None and offset + len(hits) < total:
         navigation.append(InlineKeyboardButton(
             text="Вперёд →", callback_data=f"find:page:{token}:{page + 1}"
         ))
@@ -258,7 +262,7 @@ async def process_find_request(
         build_find_text(query, hits[:5], total=len(hits))
         + ("\n\nПоиск доступен только за сегодня и вчера." if result.partial else "")
         + ("\nПоказаны не все совпадения." if result.limited else ""),
-        reply_markup=build_find_keyboard(min(len(hits), 5), token, total=len(hits)),
+        reply_markup=build_find_keyboard(hits[:5], token, total=len(hits)),
     )
 
 
@@ -291,7 +295,7 @@ async def handle_find_page(query: CallbackQuery, state: FSMContext) -> None:
     await edit_text(
         cast(Message, query.message), text,
         reply_markup=build_find_keyboard(
-            len(hits), token, page=page, total=len(raw_hits)
+            hits, token, page=page, total=len(raw_hits)
         ),
     )
     await answer_callback_once(query)

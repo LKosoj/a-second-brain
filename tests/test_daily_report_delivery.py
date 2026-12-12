@@ -187,7 +187,11 @@ def test_execute_marks_completed_work_before_report_file_failure(tmp_path, monke
     monkeypatch.setattr(
         processor,
         "_run_json_phase",
-        lambda *a, **k: {"tasks_created": [{"content": "Проверить макет", "id": "1"}]},
+        lambda *a, **k: {
+            "tasks_created": [{"content": "Проверить макет", "id": "1"}],
+            "thoughts_saved": [],
+            "crm_updated": [],
+        },
     )
     monkeypatch.setattr(
         processor,

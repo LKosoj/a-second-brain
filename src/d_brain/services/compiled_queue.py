@@ -728,6 +728,7 @@ class CompiledQueueMixin:
         *,
         force: bool,
         max_events: int,
+        forced_sources: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         now = self._now()
         now_ts = now.timestamp()
@@ -740,7 +741,11 @@ class CompiledQueueMixin:
                 if str(event.get("state") or "pending") != "pending":
                     continue
                 due_at = float(event.get("due_at") or 0)
-                if force or due_at <= now_ts:
+                force_event = force and (
+                    forced_sources is None
+                    or str(event.get("source_path") or "") not in forced_sources
+                )
+                if force_event or due_at <= now_ts:
                     ready_indices.append(index)
             skipped_updated = False
             if len(ready_indices) > 1:

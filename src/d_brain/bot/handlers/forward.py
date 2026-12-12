@@ -161,6 +161,12 @@ async def handle_forward(message: Message) -> None:
             logger.exception("Failed to log forward to session")
 
         reply = f"{capture_confirmation(message)} (от {source_name})"
+        if not raw_text.strip() and raw_content.startswith("["):
+            reply = f"Сохранены только сведения об источнике (от {source_name})."
+            if getattr(message, "poll", None) is not None:
+                reply += " Вопрос и ответы опроса не сохранены."
+            else:
+                reply += " Само вложение не сохранено."
         try:
             link_summary_message = format_link_summary_message(
                 result.summaries,

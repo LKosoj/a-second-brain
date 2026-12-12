@@ -10,6 +10,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -2620,6 +2621,7 @@ def test_compiled_briefings_run_queue_worker_force_does_not_loop_on_retry_backof
         force: bool,
         max_events: int,
         on_event_processed: Callable[[], None] | None = None,
+        forced_sources: set[str] | None = None,
     ) -> dict[str, Any]:
         drain_calls["count"] += 1
         if drain_calls["count"] > 5:
@@ -2631,6 +2633,7 @@ def test_compiled_briefings_run_queue_worker_force_does_not_loop_on_retry_backof
             force=force,
             max_events=max_events,
             on_event_processed=on_event_processed,
+            forced_sources=forced_sources,
         )
 
     monkeypatch.setattr(service, "_drain_queue_once", counting_drain_queue_once)
@@ -2710,6 +2713,7 @@ def test_compiled_briefings_run_queue_worker_force_respects_backoff_across_poll_
         force: bool,
         max_events: int,
         on_event_processed: Callable[[], None] | None = None,
+        forced_sources: set[str] | None = None,
     ) -> dict[str, Any]:
         drain_calls["count"] += 1
         if drain_calls["count"] > 30:
@@ -2721,6 +2725,7 @@ def test_compiled_briefings_run_queue_worker_force_respects_backoff_across_poll_
             force=force,
             max_events=max_events,
             on_event_processed=on_event_processed,
+            forced_sources=forced_sources,
         )
 
     monkeypatch.setattr(service, "_drain_queue_once", counting_drain_queue_once)
@@ -2794,6 +2799,7 @@ def test_compiled_briefings_run_queue_worker_does_not_loop_on_budget_exhausted(
         force: bool,
         max_events: int,
         on_event_processed: Callable[[], None] | None = None,
+        forced_sources: set[str] | None = None,
     ) -> dict[str, Any]:
         drain_calls["count"] += 1
         if drain_calls["count"] > 30:
@@ -2805,6 +2811,7 @@ def test_compiled_briefings_run_queue_worker_does_not_loop_on_budget_exhausted(
             force=force,
             max_events=max_events,
             on_event_processed=on_event_processed,
+            forced_sources=forced_sources,
         )
 
     monkeypatch.setattr(service, "_drain_queue_once", counting_drain_queue_once)
@@ -2872,6 +2879,7 @@ def test_compiled_briefings_run_queue_worker_ignores_in_flight_event_due_at(
         force: bool,
         max_events: int,
         on_event_processed: Callable[[], None] | None = None,
+        forced_sources: set[str] | None = None,
     ) -> dict[str, Any]:
         drain_calls["count"] += 1
         if drain_calls["count"] > 30:
@@ -2883,6 +2891,7 @@ def test_compiled_briefings_run_queue_worker_ignores_in_flight_event_due_at(
             force=force,
             max_events=max_events,
             on_event_processed=on_event_processed,
+            forced_sources=forced_sources,
         )
 
     monkeypatch.setattr(service, "_drain_queue_once", counting_drain_queue_once)
@@ -15372,3 +15381,108 @@ def test_compile_prompt_places_invariants_in_primacy_zone_and_groups_rules(
         "Never invent a plausible alternative."
         in instructions[decisions_pos:claims_pos]
     )
+
+
+def test_forced_worker_tries_each_of_nine_sources_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    service = _compiled_service(tmp_path / 'vault')
+    for i in range(9):
+        service.enqueue_refresh(source_path=f'daily/{i}.md', source_excerpt='body')
+    calls: list[str] = []
+    monkeypatch.setattr(service, 'is_available', lambda: True)
+    def fail(**kwargs):
+        calls.append(kwargs['source_path'])
+        return {'updated': [], 'errors': ['network-timeout']}
+    monkeypatch.setattr(service, 'refresh_after_write', fail)
+    service.run_queue_worker(
+        force=True, max_events=8, refresh_qmd=False, idle_seconds=0
+    )
+    assert len(calls) == len(set(calls)) == 9
+    assert len(service._load_queue()) == 9
+    service.run_queue_worker(
+        force=True, max_events=8, refresh_qmd=False, idle_seconds=0
+    )
+    assert len(calls) == 18
+
+
+def test_enqueue_new_source_version_resets_attempts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    vault = tmp_path / 'vault'
+    service = _compiled_service(vault)
+    source = vault / 'daily' / 'source.md'
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text('first')
+    service.enqueue_refresh(source_path='daily/source.md', source_excerpt='')
+    queue = service._load_queue()
+    queue[0]['attempts'] = 2
+    service._save_queue(queue)
+    service.enqueue_refresh(source_path='daily/source.md', source_excerpt='')
+    assert service._load_queue()[0]['attempts'] == 2
+    source.write_text('second')
+    service.enqueue_refresh(source_path='daily/source.md', source_excerpt='')
+    assert service._load_queue()[0]['attempts'] == 0
+    monkeypatch.setattr(
+        service, 'refresh_after_write',
+        lambda **kwargs: {'updated': [], 'errors': ['network-timeout']},
+    )
+    service._drain_queue_once(force=True, max_events=1)
+    assert service._load_queue()[0]['attempts'] == 1
+
+
+def test_daily_edit_during_page_generation_prevents_write(
+    tmp_path: Path, monkeypatch
+) -> None:
+    vault = tmp_path / 'vault'
+    service = _compiled_service(vault)
+    source = vault / 'daily' / 'source.md'
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text('old entry')
+    version = (source, source.stat())
+    target = CompiledBriefingTarget(
+        domain='topics', title='Demo', slug='demo', description='', reason=''
+    )
+    monkeypatch.setattr(
+        service, '_semantic_resolve_target_full',
+        lambda target: SimpleNamespace(target=None, duplicate_candidate=''),
+    )
+    def generate(**kwargs):
+        source.write_text('changed entry')
+        return {}
+    monkeypatch.setattr(service, '_run_json_dict_prompt', generate)
+    monkeypatch.setattr(
+        service, '_extract_and_verify_claims', lambda **kwargs: ([], [])
+    )
+    monkeypatch.setattr(service, '_render_briefing', lambda **kwargs: 'rendered')
+    monkeypatch.setattr(service, '_apply_partial_sections', lambda **kwargs: 'rendered')
+    with pytest.raises(compiled_briefings._DailySourceChanged):
+        service._upsert_briefing(
+            target=target, source_rel_path='daily/source.md',
+            source_excerpt='old entry', signal=None, daily_version=version,
+        )
+    assert not (vault / 'compiled/topics/demo.md').exists()
+
+
+def test_daily_edit_during_target_selection_preserves_new_queue_item(
+    tmp_path: Path, monkeypatch
+) -> None:
+    vault = tmp_path / 'vault'
+    service = _compiled_service(vault)
+    source = vault / 'daily' / 'source.md'
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text('old entry')
+    service.enqueue_refresh(source_path='daily/source.md', source_excerpt='old entry')
+    monkeypatch.setattr(service, 'is_available', lambda: True)
+    def resolve(**kwargs):
+        source.write_text('new entry')
+        service.enqueue_refresh(
+            source_path='daily/source.md', source_excerpt='new entry'
+        )
+        return []
+    monkeypatch.setattr(service, '_resolve_targets', resolve)
+    result = service._drain_queue_once(force=True, max_events=1)
+    assert result['updated'] == []
+    queue = service._load_queue()
+    assert len(queue) == 1 and queue[0]['source_excerpt'] == 'new entry'
+    assert queue[0]['state'] == 'pending'

@@ -281,7 +281,10 @@ def test_invalid_categories_do_not_mark_entries(tmp_path, monkeypatch):
          "task_content": "Позвонить"},
     ]}
     monkeypatch.setattr(processor, "_build_execute_prompt", lambda day: "execute")
-    monkeypatch.setattr(processor, "_run_json_phase", lambda *a, **k: {})
+    monkeypatch.setattr(
+        processor, "_run_json_phase",
+        lambda *a, **k: {"tasks_created": [], "thoughts_saved": [], "crm_updated": []},
+    )
     monkeypatch.setattr(processor, "_reconcile_capture_todoist_tasks", lambda *a: None)
     monkeypatch.setattr(processor, "_write_session_json", lambda *a: None)
     monkeypatch.setattr(processor, "_normalize_saved_thoughts", lambda *a, **k: None)
@@ -309,3 +312,21 @@ def test_oversized_daily_stops_before_classification(tmp_path, monkeypatch):
     assert "не помещается" in result["error"]
     assert calls == []
     assert daily.read_bytes() == original
+
+
+@pytest.mark.parametrize("response", [{}, {"error": "failed"},
+                                      {"error": "failed", "tasks_created": [],
+                                       "thoughts_saved": [], "crm_updated": []}])
+def test_execute_empty_result_does_not_mark_idea(tmp_path, monkeypatch, response):
+    processor = CliProcessor(tmp_path / "vault")
+    _write_vault_manifest(processor.vault_path)
+    day = date(2026, 12, 12)
+    daily = processor._ensure_daily_file(day)
+    snapshot = "## 10:00 [text]\nИдея\n"
+    daily.write_text(snapshot)
+    capture = {"entries": [{"time": "10:00", "type": "text", "classification": "idea"}]}
+    monkeypatch.setattr(processor, "_build_execute_prompt", lambda day: "execute")
+    monkeypatch.setattr(processor, "_run_json_phase", lambda *a, **k: response)
+    with pytest.raises(ValueError):
+        processor._daily_workflow._execute(day, capture, snapshot)
+    assert "already_processed" not in daily.read_text()

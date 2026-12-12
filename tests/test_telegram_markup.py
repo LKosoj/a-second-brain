@@ -213,3 +213,23 @@ def test_markdown_to_document_html_sanitizes_unsafe_href_schemes() -> None:
     assert 'href="mailto:user@example.com"' in rendered
     assert 'href="#section-1"' in rendered
     assert 'href="/docs/page"' in rendered
+
+
+def test_images_after_checkbox_and_wikilink() -> None:
+    markdown = ('- [ ] task ![first](attachments/a.png) '
+                '[[note]] ![second](attachments/b(1).jpg)')
+    assert extract_attachment_image_refs(markdown) == [
+        'attachments/a.png', 'attachments/b(1).jpg'
+    ]
+    assert replace_markdown_image_links(markdown, lambda path: 'resolved/' + path) == (
+        '- [ ] task ![first](resolved/attachments/a.png) '
+        '[[note]] ![second](resolved/attachments/b(1).jpg)'
+    )
+
+
+def test_nested_brackets_in_link_labels() -> None:
+    markdown = '[Текст [1]](url) ![Фото [1]](attachments/a.jpg)'
+    assert extract_attachment_image_refs(markdown) == ['attachments/a.jpg']
+    assert replace_markdown_image_links(markdown, lambda path: 'resolved/' + path) == (
+        '[Текст [1]](url) ![Фото [1]](resolved/attachments/a.jpg)'
+    )

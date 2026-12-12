@@ -110,12 +110,12 @@ async def _run_to_thread_with_status(
 
 # Captures awaiting classification or link loading, keyed by Telegram message.
 @dataclass
-class _PendingCapture:
+class PendingCapture:
     done: asyncio.Event
     latest: Message | None = None
 
 
-pending_captures: dict[tuple[int, int], _PendingCapture] = {}
+pending_captures: dict[tuple[int, int], PendingCapture] = {}
 
 
 @router.message(lambda m: m.text is not None and not m.text.startswith("/"))
@@ -124,7 +124,7 @@ async def handle_text(message: Message) -> None:
         await _handle_text(message)
         return
     key = (message.chat.id, message.message_id)
-    pending = _PendingCapture(done=asyncio.Event())
+    pending = PendingCapture(done=asyncio.Event())
     pending_captures[key] = pending
     try:
         await _handle_text(message)
@@ -309,7 +309,7 @@ async def _handle_text(message: Message) -> None:
                 ]])
         except Exception:
             logger.exception("Failed to prepare text capture actions")
-        reply = f"✓ Сохранено в {timestamp:%H:%M}"
+        reply = f"✓ Текст сохранён в дневник в {timestamp:%H:%M}"
         try:
             daily = await asyncio.to_thread(
                 storage.get_daily_file(timestamp.date()).read_text, encoding="utf-8"

@@ -869,8 +869,8 @@ async def test_search_pages_and_stale_buttons(vault, monkeypatch, count):
     message, state = FakeMessage(), FakeState()
     await find_handler.process_find_request(message, "q", state)
     markup = message.answers[-1][1]["reply_markup"]
-    assert len(markup.inline_keyboard[0]) == 5
-    assert (len(markup.inline_keyboard) == 2) == (count > 5)
+    assert len(markup.inline_keyboard) == 5 + (count > 5)
+    assert all(len(row) == 1 for row in markup.inline_keyboard)
     if count == 5:
         return
     token = state.results["find_token"]
@@ -1114,3 +1114,15 @@ async def test_last_search_survives_cancelled_inputs_until_next_search(
     await find_handler.process_find_request(message, "пусто", state)
     await find_handler.handle_find_open(query, state, bot)
     assert len(bot.sent) == 1 and query.answer_calls[-1][1]
+
+
+def test_find_keyboard_shows_short_titles_on_second_page() -> None:
+    hits = [
+        find_handler.FindHit(rel_path="a.md", title="Кириллица " * 10, snippet=""),
+        find_handler.FindHit(rel_path="b.md", title="", snippet=""),
+    ]
+    keyboard = find_handler.build_find_keyboard(hits, "token", page=1, total=7)
+    expected = "📄 6. " + ("Кириллица " * 10).strip()[:40]
+    assert keyboard.inline_keyboard[0][0].text == expected
+    assert keyboard.inline_keyboard[1][0].text == "📄 7. Без названия"
+    assert keyboard.inline_keyboard[0][0].callback_data == "find:open:token:5"

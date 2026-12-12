@@ -528,7 +528,9 @@ def test_second_scheduled_run_of_the_same_day_does_not_recreate_tasks(
             for entry in capture_json["entries"]:
                 if entry.get("classification") == "task":
                     content = entry.get("task_content", "")
-                    tasks_created.append({"content": content})
+                    tasks_created.append(
+                        {"id": str(len(created_tasks) + 1), "content": content}
+                    )
                     created_tasks.append(content)
             return json.dumps(
                 {
@@ -635,7 +637,9 @@ def test_new_entry_added_after_marked_entries_is_processed_alone_on_rerun(
             for entry in capture_json["entries"]:
                 if entry.get("classification") == "task":
                     content = entry.get("task_content", "")
-                    tasks_created.append({"content": content})
+                    tasks_created.append(
+                        {"id": str(len(created_tasks) + 1), "content": content}
+                    )
                     created_tasks.append(content)
             return json.dumps(
                 {
@@ -1175,7 +1179,7 @@ def test_capture_tolerates_metadata_update_and_defers_only_edited_entry(
         if "execute.md" in prompt:
             captured = json.loads((vault / ".session/capture.json").read_text())
             assert "task_content" not in captured["entries"][1]
-            return '{"tasks_created":[]}'
+            return '{"tasks_created":[],"thoughts_saved":[],"crm_updated":[]}'
         return "ok"
 
     _stub_daily_pipeline(processor, fake_run)

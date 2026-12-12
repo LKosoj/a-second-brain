@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from aiogram import Bot, Dispatcher, Router
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import Chat, Message, Update, User
@@ -721,3 +722,33 @@ def test_extra_comma_minute_digit_is_rejected() -> None:
     now = datetime(2026, 12, 12, 12)
     assert parse_reminder("напомни завтра в 9,300 позвонить", now) is None
     assert parse_reminder("напомни завтра 9,300 позвонить", now) is None
+
+@pytest.mark.parametrize("ending", ["", "\n", "broken"])
+def test_append_reminder_preserves_line_boundary(tmp_path: Path, ending: str) -> None:
+    reminder = Reminder(due_at=datetime(2026, 9, 4, 9, tzinfo=UTC), text="новое")
+    first = add_reminder(tmp_path, 1, reminder)
+    path = tmp_path / ".session" / "reminders.jsonl"
+    original = path.read_text(encoding="utf-8").rstrip("\n")
+    prefix = original + ending if ending != "broken" else original + "\n{broken"
+    path.write_text(prefix, encoding="utf-8")
+    second = add_reminder(tmp_path, 1, reminder)
+    boundary = "" if prefix.endswith("\n") else "\n"
+    assert path.read_text(encoding="utf-8").startswith(prefix + boundary)
+    assert [item.id for item in list_pending(tmp_path)] == [first.id, second.id]
+
+
+def test_calendar_comma_time_choices_and_ambiguous_numbers() -> None:
+    from d_brain.services.reminders import ambiguous_reminder_choices
+
+    now = datetime(2026, 12, 12, 8, tzinfo=UTC)
+    for phrase in ("15 декабря", "в пятницу"):
+        choices = ambiguous_reminder_choices(f"напомни {phrase} в 9,30 позвонить", now)
+        assert choices is not None
+        assert [(item.due_at.hour, item.due_at.minute) for item in choices] == [
+            (9, 0), (9, 30)
+        ]
+        assert parse_reminder(f"напомни {phrase} в 9,300 позвонить", now) is None
+    assert parse_reminder("напомни завтра 13 декабря в 10 позвонить", now) is None
+    result = parse_reminder("напомни завтра 2 раза проверить", now)
+    assert result is not None and result.text == "2 раза проверить"
+    assert result.due_at.hour == 9

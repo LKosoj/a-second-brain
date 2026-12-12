@@ -954,7 +954,7 @@ def test_plaud_sync_creates_tasks_only_for_high_confidence_recent_items(
     ]
 
 
-def test_plaud_sync_does_not_retry_when_todoist_is_disabled(
+def test_plaud_sync_retries_when_todoist_key_is_restored(
     tmp_path: Path,
     frozen_clock: datetime,
 ) -> None:
@@ -1009,7 +1009,11 @@ def test_plaud_sync_does_not_retry_when_todoist_is_disabled(
     )
 
     assert result["tasks_created"] == 0
-    assert state["recordings"]["file-no-todoist"]["owner_eval_pending"] is False
+    assert state["recordings"]["file-no-todoist"]["owner_eval_pending"] is True
+    service.todoist_api_key = "token"
+    service._create_todoist_tasks = lambda *a, **k: ["task-1"]  # type: ignore[method-assign]
+    result = service.sync(backfill=True, refresh_qmd=False)
+    assert result["tasks_created"] == 1
 
 
 def test_plaud_sync_retries_recent_owner_eval_after_archive_only_backfill(
@@ -2609,3 +2613,73 @@ def test_plaud_requires_boolean_true(tmp_path, frozen_clock, monkeypatch, permis
         permission,
     )
     assert result["tasks_created"] == 0
+
+
+def test_plaud_unknown_send_is_not_reimported(tmp_path, frozen_clock):
+    vault = tmp_path / "vault"
+    detail = {"file_id": "one", "title": "Memo",
+              "record_time": int(frozen_clock.timestamp() * 1000),
+              "trans_result": "Задача", "ai_content": {"summary": "Задача"}}
+    service = PlaudSyncService(
+        vault, bearer_token="token", todoist_api_key="token",
+        client=_FakePlaudClient([{"file_id": "one"}], {"one": detail}),
+    )
+    calls = {"analysis": 0, "send": 0}
+    def classify(prompt):
+        calls["analysis"] += 1
+        return json.dumps({"todoist_create": True, "owner_confidence": "high",
+                           "tasks": [{"content": "Задача"}]})
+    def send(*args, **kwargs):
+        calls["send"] += 1
+        service._unconfirmed_titles.append("Задача")
+        return None
+    service._run_prompt = classify
+    service._create_todoist_tasks = send
+    results = [service.sync(backfill=True, refresh_qmd=False) for _ in range(3)]
+    assert calls == {"analysis": 1, "send": 1}
+    assert [r["imported"] for r in results] == [1, 0, 0]
+    assert ["tasks_unconfirmed_notice" in r for r in results] == [True, False, False]
+
+
+@pytest.mark.parametrize("verdict", [
+    {}, {"todoist_create": True, "tasks": []},
+    {"todoist_create": True, "tasks": [{"content": "A"}]},
+    {"todoist_create": False, "owner_confidence": "none",
+     "tasks": [{"content": "A"}]},
+    {"todoist_create": False, "owner_confidence": "invalid", "tasks": []},
+])
+def test_plaud_incomplete_verdict_stays_pending(tmp_path, frozen_clock, verdict):
+    vault = tmp_path / "vault"
+    detail = {"file_id": "one", "title": "Memo",
+              "record_time": int(frozen_clock.timestamp() * 1000),
+              "trans_result": "Задача", "ai_content": {"summary": "Задача"}}
+    service = PlaudSyncService(
+        vault, bearer_token="token", todoist_api_key="token",
+        client=_FakePlaudClient([{"file_id": "one"}], {"one": detail}),
+    )
+    service._run_prompt = lambda prompt: json.dumps(verdict)
+    service.sync(backfill=True, refresh_qmd=False)
+    state = json.loads((vault / ".sync/plaud-state.json").read_text())
+    assert state["recordings"]["one"]["owner_eval_pending"] is True
+
+
+def test_plaud_retries_incomplete_negative_verdict(tmp_path, frozen_clock):
+    vault = tmp_path / "vault"
+    detail = {"file_id": "one", "title": "Memo",
+              "record_time": int(frozen_clock.timestamp() * 1000),
+              "trans_result": "Заметка", "ai_content": {"summary": "Заметка"}}
+    service = PlaudSyncService(
+        vault, bearer_token="token", todoist_api_key="token",
+        client=_FakePlaudClient([{"file_id": "one"}], {"one": detail}),
+    )
+    verdicts = iter([
+        {"todoist_create": False, "tasks": []},
+        {"todoist_create": False, "tasks": [], "owner_confidence": "none"},
+    ])
+    service._run_prompt = lambda prompt: json.dumps(next(verdicts))
+    service.sync(backfill=True, refresh_qmd=False)
+    state_path = vault / ".sync/plaud-state.json"
+    assert json.loads(state_path.read_text())["recordings"]["one"]["owner_eval_pending"]
+    service.sync(backfill=True, refresh_qmd=False)
+    state = json.loads(state_path.read_text())
+    assert state["recordings"]["one"]["owner_eval_pending"] is False

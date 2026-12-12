@@ -768,7 +768,8 @@ async def _leak_photo(monkeypatch, tmp_path: Path) -> list[str]:  # noqa: ANN001
     monkeypatch.setattr(photo_handler, "get_settings", lambda: _settings(tmp_path))
     monkeypatch.setattr(photo_handler, "_save_photo", _boom)
     message = SimpleNamespace(
-        photo=[object()], from_user=SimpleNamespace(id=42), media_group_id=None
+        photo=[object()], from_user=SimpleNamespace(id=42), media_group_id=None,
+        chat=SimpleNamespace(id=42), message_id=1,
     )
     await photo_handler.handle_photo(message, _FakeBot())
     return answers
@@ -1129,3 +1130,46 @@ async def test_audio_caption_does_not_complete_an_incomplete_reminder(
     await voice_handler.handle_voice(message, _FakeBot())
     assert list_pending(tmp_path) == []
     assert "Позвонить" in _daily_text(tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["poll", "sticker"])
+async def test_forward_unsupported_content_reports_source_only(
+    monkeypatch, tmp_path: Path, kind: str
+) -> None:
+    answers = []
+
+    async def answer(message, text, **kwargs):
+        answers.append(text)
+
+    monkeypatch.setattr(forward_handler, "get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr(forward_handler, "answer_text", answer)
+    message = _real_message()
+    payload = message.model_dump()
+    payload[kind] = (
+        {
+            "id": "1",
+            "question": "Секрет?",
+            "options": [],
+            "total_voter_count": 0,
+            "is_closed": False,
+            "is_anonymous": True,
+            "type": "regular",
+            "allows_multiple_answers": False,
+            "allows_revoting": False,
+            "members_only": False,
+        }
+        if kind == "poll"
+        else {
+            "file_id": "x",
+            "file_unique_id": "y",
+            "type": "regular",
+            "width": 1,
+            "height": 1,
+            "is_animated": False,
+            "is_video": False,
+        }
+    )
+    await forward_handler.handle_forward(Message.model_validate(payload))
+    assert "только сведения об источнике" in answers[0]
+    assert ("вопрос и ответы" in answers[0].lower()) == (kind == "poll")
+    assert ("вложение не сохранено" in answers[0]) == (kind == "sticker")

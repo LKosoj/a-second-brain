@@ -176,7 +176,7 @@ def _open_conflict_pages(vault_path: Path) -> list[str]:
     return pages
 
 
-def _todoist_overdue(settings: Any) -> list[str]:
+def _todoist_overdue(settings: Any) -> list[str] | None:
     """Overdue Todoist tasks as ``"title (YYYY-MM-DD)"``, most urgent first.
 
     Best-effort: ``TodoistTasks`` shells out to ``mcp-cli`` (subprocess,
@@ -197,11 +197,11 @@ def _todoist_overdue(settings: Any) -> list[str]:
         )
     except Exception as exc:
         logger.warning("Skipping Todoist overdue block: %s", exc)
-        return []
+        return None
     return [f"{task.content} ({task.due[:10]})" for task in overdue]
 
 
-def _calendar_meetings(settings: Any, day: date) -> tuple[list[str], bool]:
+def _calendar_meetings(settings: Any, day: date) -> tuple[list[str], bool | str]:
     """Meeting lines for ``day`` and whether the calendar failed.
 
     Best-effort: the feed is optional and lives on someone else's server.
@@ -212,7 +212,9 @@ def _calendar_meetings(settings: Any, day: date) -> tuple[list[str], bool]:
     result = calendar_ics.fetch_day(url, day)
     if result.error:
         return [], True
-    return calendar_ics.format_brief_lines(result.events, day, owner_tz()), False
+    return calendar_ics.format_brief_lines(result.events, day, owner_tz()), (
+        "partial" if result.partial else False
+    )
 
 
 def _same_day_earlier(today: date) -> list[date]:
@@ -299,7 +301,8 @@ def build_morning_brief(
     *,
     todoist_overdue: list[str] | None = None,
     meetings: list[str] | None = None,
-    calendar_error: bool = False,
+    calendar_error: bool | str = False,
+    todoist_error: bool = False,
 ) -> str:
     """Assemble the short 08:00 owner digest.
 
@@ -328,6 +331,7 @@ def build_morning_brief(
         or conflict_pages
         or meeting_lines
         or calendar_error
+        or todoist_error
     ):
         return "Сегодня без хвостов"
 
@@ -346,12 +350,16 @@ def build_morning_brief(
 
     if meeting_lines:
         lines.extend(["", "**Встречи сегодня**", *meeting_lines])
+    if calendar_error == "partial":
+        lines.extend(["", "**Календарь:** проверен частично"])
     elif calendar_error:
         lines.extend(["", "**Встречи сегодня:** календарь недоступен"])
 
     if overdue:
         lines.extend(["", "**Просроченные задачи Todoist**"])
         lines.extend(f"- {item}" for item in overdue)
+    if todoist_error:
+        lines.extend(["", "**Todoist:** не удалось проверить задачи"])
 
     if conflict_pages:
         lines.extend(
@@ -395,6 +403,7 @@ def main() -> int:
             todoist_overdue=overdue,
             meetings=meetings,
             calendar_error=calendar_error,
+            todoist_error=overdue is None,
         )
     except Exception as exc:  # pragma: no cover - CLI boundary
         logger.exception("Morning brief build crashed")

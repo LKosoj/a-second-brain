@@ -269,7 +269,7 @@ def test_todoist_overdue_survives_api_failure(
     settings = SimpleNamespace(todoist_api_key="key", vault_path=tmp_path)
 
     with caplog.at_level(logging.WARNING, logger="d_brain.run_morning_brief"):
-        assert run_morning_brief._todoist_overdue(settings) == []
+        assert run_morning_brief._todoist_overdue(settings) is None
 
     assert "boom" in caplog.text
 
@@ -517,3 +517,28 @@ def test_morning_brief_launchd_plist_renders_at_hour_8(tmp_path: Path) -> None:
     assert "<integer>8</integer>" in rendered
     assert "<key>Minute</key>" in rendered
     assert "@" not in rendered
+
+
+def test_main_reports_todoist_timeout_and_calendar_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault_path = tmp_path / 'vault'
+    _write_daily(vault_path, date(2026, 9, 2), '## 10:00 [text]\n- [ ] Позвонить\n')
+    send = Mock()
+    monkeypatch.setattr(
+        run_morning_brief, 'get_settings',
+        lambda: SimpleNamespace(vault_path=vault_path, todoist_api_key='key'),
+    )
+    monkeypatch.setattr(
+        run_morning_brief, 'TodoistTasks', _fake_todoist(TimeoutError())
+    )
+    monkeypatch.setattr(
+        run_morning_brief, '_calendar_meetings', lambda *_: (['- Встреча'], 'partial')
+    )
+    monkeypatch.setattr(run_morning_brief, 'send_telegram_text_sync', send)
+    monkeypatch.setattr(sys, 'argv', ['x', '--date', '2026-09-03'])
+    assert run_morning_brief.main() == 0
+    text = send.call_args.args[0]
+    assert 'Позвонить' in text and 'Встреча' in text
+    assert 'не удалось проверить задачи' in text and 'проверен частично' in text
+    assert 'Сегодня без хвостов' not in text

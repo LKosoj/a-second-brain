@@ -650,7 +650,7 @@ def test_handle_text_capture_offloads_daily_write_to_thread(
         "read_text"
     ]
     assert answers == [
-        f"✓ Сохранено в {text_handler.to_owner(FakeMessage.date):%H:%M}"
+        f"✓ Текст сохранён в дневник в {text_handler.to_owner(FakeMessage.date):%H:%M}"
         "\nЗаписей за день: 2"
     ]
     assert any("Сохраняю заметку…" in item for item in status_updates)
@@ -1050,6 +1050,7 @@ def _run_handle_voice_trust_case(
             answers.append(text)
 
     FakeMessage.message_id = message_id  # type: ignore[attr-defined]
+    FakeMessage.chat = SimpleNamespace(id=42)  # type: ignore[attr-defined]
     FakeMessage.forward_origin = forward_origin  # type: ignore[attr-defined]
 
     async def fake_answer_text(_message, text: str, **kwargs):  # noqa: ANN001, ARG001, ANN202
@@ -1611,6 +1612,7 @@ def test_handle_photo_offloads_storage_writes_to_thread(
         from_user = FakeUser()
         date = FakeDate()
         message_id = 404
+        chat = SimpleNamespace(id=42)
         media_group_id = None
         link = None
         forward_origin = None
@@ -1654,7 +1656,7 @@ def test_handle_photo_offloads_storage_writes_to_thread(
     asyncio.run(photo_handler.handle_photo(FakeMessage(), FakeBot()))
 
     assert calls == ["save_attachment", "analyze", "enrich_text", "append_to_daily"]
-    assert answers == ["📷 ✓ Сохранено"]
+    assert answers == ["📷 ✓ Фото с подписью сохранено в дневник"]
 
 
 def _run_handle_photo_trust_case(
@@ -1747,6 +1749,7 @@ def _run_handle_photo_trust_case(
             answers.append(text)
 
     FakeMessage.message_id = message_id  # type: ignore[attr-defined]
+    FakeMessage.chat = SimpleNamespace(id=42)  # type: ignore[attr-defined]
     FakeMessage.forward_origin = forward_origin  # type: ignore[attr-defined]
     FakeMessage.caption = caption  # type: ignore[attr-defined]
 
@@ -1812,7 +1815,7 @@ def test_handle_photo_forwarded_gets_forwarded_trust_and_keeps_analysis(
         description="Чужая фотография",
     )
 
-    assert answers == ["📷 ✓ Сохранено"]
+    assert answers == ["📷 ✓ Фото без подписи сохранено в дневник"]
     assert call["msg_type"] == "[forward from: Colleague]"
     # The value the fix must not regress: analysis still ran and its
     # description still lands in the saved daily content.
@@ -1842,7 +1845,7 @@ def test_handle_photo_own_gets_own_trust(
         description="Своя фотография",
     )
 
-    assert answers == ["📷 ✓ Сохранено"]
+    assert answers == ["📷 ✓ Фото без подписи сохранено в дневник"]
     assert call["msg_type"] == "[photo]"
     assert "Своя фотография" in call["content"]
 
@@ -1877,7 +1880,7 @@ def test_handle_photo_forwarded_caption_injection_is_defused_without_escalating_
         caption=injected_caption,
     )
 
-    assert answers == ["📷 ✓ Сохранено"]
+    assert answers == ["📷 ✓ Фото с подписью сохранено в дневник"]
     assert call["msg_type"] == "[forward from: Colleague]"
     # The handler itself does not strip anything from the caption.
     assert "## 14:40 [text]" in call["content"]
@@ -3076,6 +3079,7 @@ def test_handle_photo_failed_confirmation_is_not_reported_as_a_lost_photo(
         from_user = SimpleNamespace(id=42)
         date = datetime(2026, 4, 4, 12, 0, 0)
         message_id = 912
+        chat = SimpleNamespace(id=42)
         media_group_id = None
         link = None
         forward_origin = None
@@ -3119,7 +3123,7 @@ def test_handle_photo_failed_confirmation_is_not_reported_as_a_lost_photo(
     asyncio.run(photo_handler.handle_photo(FakeMessage(), FakeBot()))
 
     assert calls == ["save_attachment", "analyze", "append_to_daily"]
-    assert answers == ["📷 ✓ Сохранено"]
+    assert answers == ["📷 ✓ Фото без подписи сохранено в дневник"]
 
 
 def test_handle_document_failure_report_survives_a_failed_fallback_send(

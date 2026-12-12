@@ -51,7 +51,9 @@ def test_backup_details(tmp_path):
 
 @pytest.mark.asyncio
 async def test_late_home_does_not_replace_input(tmp_path, monkeypatch):
-    session = SimpleNamespace(current_screen="home", meeting_input_lock=asyncio.Lock())
+    session = SimpleNamespace(
+        current_screen="home", meeting_input_lock=asyncio.Lock(), task_loaded_at=None
+    )
     monkeypatch.setattr(dashboard, "get_dashboard_session", lambda *a, **k: session)
     started = asyncio.Event()
     release = asyncio.Event()
@@ -128,7 +130,9 @@ async def test_attention_navigation_and_empty_queue(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_input_follows_inflight_home_render(tmp_path, monkeypatch):
-    session = SimpleNamespace(current_screen="home", meeting_input_lock=asyncio.Lock())
+    session = SimpleNamespace(
+        current_screen="home", meeting_input_lock=asyncio.Lock(), task_loaded_at=None
+    )
     monkeypatch.setattr(dashboard, "get_dashboard_session", lambda *a, **k: session)
     monkeypatch.setattr(dashboard, "save_dashboard_session", lambda *a: None)
     entered, release = asyncio.Event(), asyncio.Event()

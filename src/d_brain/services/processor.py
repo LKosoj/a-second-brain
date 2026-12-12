@@ -2020,18 +2020,21 @@ class CliProcessor:
                 *self._carried_unconfirmed_tasks,
             ]
             self._carried_unconfirmed_tasks = []
-        created = self._json_dict_list(execute_data, "tasks_created")
-        created_contents = {
-            " ".join(str(item.get("content") or "").split()).casefold()
+        created = [
+            item for item in self._json_dict_list(execute_data, "tasks_created")
+            if str(item.get("id") or "").strip()
+        ]
+        execute_data["tasks_created"] = created
+        created_identities = {
+            task_identity(item)
             for item in created
-            if str(item.get("content") or "").strip()
         }
         missing: list[dict[str, Any]] = []
         for entry in self._json_dict_list(capture_data, "entries"):
             if str(entry.get("classification") or "").strip() != "task":
                 continue
             content = " ".join(str(entry.get("task_content") or "").split())
-            if not content or content.casefold() in created_contents:
+            if not content:
                 continue
             task: dict[str, Any] = {
                 "content": content,
@@ -2043,7 +2046,8 @@ class CliProcessor:
             entities = entry.get("entities")
             if isinstance(entities, list) and entities:
                 task["project_hint"] = str(entities[0])
-            missing.append(task)
+            if task_identity(task) not in created_identities:
+                missing.append(task)
 
         if not missing:
             return

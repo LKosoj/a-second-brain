@@ -462,11 +462,11 @@ async def test_handle_edited_command_or_unsaved_message_stays_silent(
     replies.assert_not_awaited()
 
 
-def test_edited_filter_ignores_commands_and_empty_messages() -> None:
+def test_edited_filter_accepts_text_and_ignores_empty_messages() -> None:
     accepts = edit_handler.router.edited_message.handlers[0].filters[0].callback
     assert accepts(_edited(1, text="обычный текст"))
     assert accepts(_edited(1, caption="подпись"))
-    assert not accepts(_edited(1, text="/do сделай"))
+    assert accepts(_edited(1, text="/do сделай"))
     assert not accepts(_edited(1, text=None))
 
 
@@ -1092,7 +1092,7 @@ async def test_edit_waits_for_pending_capture_and_applies_latest(
     first = _edited(123, text="первая правка", sent=day)
     last = _edited(123, text="последняя правка", sent=day)
     first.chat = last.chat = SimpleNamespace(id=1)
-    pending = text_handler._PendingCapture(done=asyncio.Event())
+    pending = text_handler.PendingCapture(done=asyncio.Event())
     text_handler.pending_captures[(1, 123)] = pending
     a = asyncio.create_task(edit_handler.handle_edited(first))
     await asyncio.sleep(0)
@@ -1270,3 +1270,123 @@ def test_undo_while_building_impact_catalog_skips_model(
     assert len(queued) == 1
     assert queued[0]["state"] == "pending"
     assert "отменённая" not in queued[0]["source_excerpt"]
+
+
+async def test_edit_saved_text_to_path(
+    storage: VaultStorage, vault: Path, replies: AsyncMock
+) -> None:
+    _save(storage, "/srv/OLD", 10, 10)
+    _log(vault, "text", 10, text="/srv/OLD")
+    await edit_handler.handle_edited(_edited(10, text="/srv/NEW"))
+    assert "/srv/NEW" in storage.read_daily(DAY)
+    assert "/srv/OLD" not in storage.read_daily(DAY)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+async def test_real_photo_handler_releases_waiting_caption_edits(
+    vault: Path, storage: VaultStorage, monkeypatch: pytest.MonkeyPatch, fail: bool
+) -> None:
+    import asyncio
+
+    from d_brain.bot.handlers import photo as photo_handler
+    from d_brain.bot.handlers import text as text_handler
+
+    now = datetime.now().astimezone()
+    original = _edited(124, caption="исходная", sent=now)
+    original.media_group_id = None
+    entered, release = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(photo_handler, "get_settings", lambda: SimpleNamespace(
+        vault_path=vault, content_language="ru"
+    ))
+    monkeypatch.setattr(photo_handler, "answer_text", AsyncMock())
+    monkeypatch.setattr(edit_handler, "answer_text", AsyncMock())
+
+    async def save_photo(message, bot):
+        entered.set()
+        await release.wait()
+        if fail:
+            raise RuntimeError("failed")
+        return photo_handler.PhotoEntry(
+            message_id=124, timestamp=now, relative_path="attachments/a.jpg",
+            caption="исходная", analysis=None,
+            source=SourceInfo(kind="telegram", ref="telegram:1:124"),
+            content_language="ru",
+        )
+
+    monkeypatch.setattr(photo_handler, "_save_photo", save_photo)
+    saving = asyncio.create_task(photo_handler.handle_photo(original, object()))
+    await entered.wait()
+    first = asyncio.create_task(edit_handler.handle_edited(
+        _edited(124, caption="первая", sent=now)
+    ))
+    await asyncio.sleep(0)
+    last = asyncio.create_task(edit_handler.handle_edited(
+        _edited(124, caption="последняя", sent=now)
+    ))
+    await asyncio.sleep(0)
+    assert not last.done()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(saving, first, last), timeout=3)
+    assert (1, 124) not in text_handler.pending_captures
+    content = storage.read_daily(now.date())
+    if fail:
+        assert "последняя" not in content
+    else:
+        assert "последняя" in content and "первая" not in content
+
+
+async def test_photo_saved_but_daily_write_failed_is_reported(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from d_brain.bot.handlers import photo as photo_handler
+
+    now = datetime.now().astimezone()
+    message = _edited(125, caption="подпись", sent=now)
+    message.media_group_id = None
+    entry = photo_handler.PhotoEntry(
+        message_id=125, timestamp=now, relative_path="attachments/a.jpg",
+        caption="подпись", analysis=None,
+        source=SourceInfo(kind="telegram", ref="telegram:1:125"),
+        content_language="ru",
+    )
+    monkeypatch.setattr(photo_handler, "get_settings", lambda: SimpleNamespace(
+        vault_path=vault, content_language="ru"
+    ))
+    monkeypatch.setattr(photo_handler, "_save_photo", AsyncMock(return_value=entry))
+    monkeypatch.setattr(photo_handler, "_append_photo_daily", AsyncMock(
+        side_effect=OSError("failed")
+    ))
+    answer = AsyncMock()
+    monkeypatch.setattr(photo_handler, "answer_text", answer)
+    await photo_handler.handle_photo(message, object())
+    assert "Фото сохранено, но не удалось записать его в дневник" in str(
+        answer.call_args
+    )
+
+
+async def test_photo_confirmation_survives_summary_format_failure(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from d_brain.bot.handlers import photo as photo_handler
+
+    now = datetime.now().astimezone()
+    message = _edited(126, caption="подпись", sent=now)
+    message.media_group_id = None
+    entry = photo_handler.PhotoEntry(
+        message_id=126, timestamp=now, relative_path="attachments/a.jpg",
+        caption="подпись", analysis=None,
+        source=SourceInfo(kind="telegram", ref="telegram:1:126"),
+        content_language="ru",
+    )
+    monkeypatch.setattr(photo_handler, "get_settings", lambda: SimpleNamespace(
+        vault_path=vault, content_language="ru"
+    ))
+    monkeypatch.setattr(photo_handler, "_save_photo", AsyncMock(return_value=entry))
+    monkeypatch.setattr(photo_handler, "_append_photo_daily", AsyncMock())
+    monkeypatch.setattr(
+        photo_handler, "format_link_summary_message", lambda *a, **k: 1 / 0
+    )
+    answer = AsyncMock()
+    monkeypatch.setattr(photo_handler, "answer_text", answer)
+    await photo_handler.handle_photo(message, object())
+    assert "Фото с подписью сохранено в дневник" in str(answer.call_args)

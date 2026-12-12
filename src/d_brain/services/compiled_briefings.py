@@ -215,6 +215,20 @@ class _DailySourceChanged(RuntimeError):
     """The daily source changed while preparing its impact request."""
 
 
+def _check_daily_version(daily_version: tuple[Path, os.stat_result] | None) -> None:
+    if daily_version is None:
+        return
+    daily_path, daily_stat = daily_version
+    try:
+        current_stat = daily_path.stat()
+    except FileNotFoundError:
+        raise _DailySourceChanged from None
+    if (current_stat.st_ino, current_stat.st_mtime_ns, current_stat.st_size) != (
+        daily_stat.st_ino, daily_stat.st_mtime_ns, daily_stat.st_size
+    ):
+        raise _DailySourceChanged
+
+
 COMPILED_BRIEFING_DOMAINS = (
     "projects",
     "people",
@@ -963,6 +977,15 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
         now = datetime.now().astimezone()
         due_at = now.timestamp() + max(0, debounce_seconds)
         clipped_excerpt = compiled_page.clip(source_excerpt, MAX_SOURCE_EXCERPT_CHARS)
+        source_file = self._resolve_lint_source_path(source_rel_path)
+        try:
+            if source_file:
+                with source_file.open("rb") as handle:
+                    source_hash = hashlib.file_digest(handle, "sha256").hexdigest()
+            else:
+                source_hash = ""
+        except OSError:
+            source_hash = ""
 
         def mutate_queue() -> None:
             queue = self._load_queue()
@@ -970,6 +993,10 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
             for event in queue:
                 if str(event.get("source_path") or "") != source_rel_path:
                     continue
+                if (event.get("source_hash") != source_hash
+                        or event.get("source_excerpt") != clipped_excerpt):
+                    event["attempts"] = 0
+                event["source_hash"] = source_hash
                 event["source_excerpt"] = clipped_excerpt
                 event["due_at"] = due_at
                 # A fresh write always re-arms a plain debounce wait, even
@@ -989,6 +1016,7 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
                     {
                         "source_path": source_rel_path,
                         "source_excerpt": clipped_excerpt,
+                        "source_hash": source_hash,
                         "enqueued_at": now.isoformat(),
                         "last_enqueued_at": now.isoformat(),
                         "due_at": due_at,
@@ -1131,6 +1159,7 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
             # reclaimed, and its error budget burned, on every poll tick
             # instead of after its backoff window.
             loop_force = force
+            forced_sources: set[str] = set()
 
             try:
                 initial_queue_size = len(self._with_queue_lock(self._load_queue))
@@ -1159,6 +1188,7 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
                     batch = self._drain_queue_once(
                         force=loop_force,
                         max_events=max_events,
+                        forced_sources=forced_sources,
                         on_event_processed=lambda: self._touch_worker_state(
                             worker_pid
                         ),
@@ -1216,7 +1246,8 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
                         # is left to force through, latch `loop_force` to
                         # `False` for the rest of this run.
                         force_ready = loop_force and any(
-                            not event.get("backoff") for event in claimable
+                            str(event.get("source_path") or "") not in forced_sources
+                            for event in claimable
                         )
                         if not force_ready:
                             loop_force = False
@@ -1294,6 +1325,7 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
         *,
         force: bool,
         max_events: int,
+        forced_sources: set[str] | None = None,
         on_event_processed: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Drain one ready queue batch without taking the outer worker lock.
@@ -1311,7 +1343,12 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
         selected = self._claim_ready_queue_events(
             force=force,
             max_events=max_events,
+            forced_sources=forced_sources,
         )
+        if forced_sources is not None:
+            forced_sources.update(
+                str(event.get("source_path") or "") for event in selected
+            )
         if not selected:
             return {
                 "drained": 0,
@@ -2285,6 +2322,7 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
                 max_updates=max_updates,
                 daily_version=daily_version,
             )
+            _check_daily_version(daily_version)
         except _DailySourceChanged:
             return {
                 "available": True, "updated": [], "errors": [], "source_changed": True
@@ -2341,7 +2379,13 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
                     source_excerpt=excerpt,
                     signal=signal,
                     force_recompile=force_recompile,
+                    daily_version=daily_version,
                 )
+            except _DailySourceChanged:
+                return {
+                    "available": True, "updated": updated, "errors": [],
+                    "source_changed": True,
+                }
             except CompiledBriefingPassBudgetExceededError:
                 # Same rationale as above: stop trying further targets for
                 # this source and report the exhaustion flag, keeping any
@@ -2836,16 +2880,7 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
             catalog=catalog,
             max_updates=max_updates,
         )
-        if daily_version is not None:
-            daily_path, daily_stat = daily_version
-            try:
-                current_stat = daily_path.stat()
-            except FileNotFoundError:
-                raise _DailySourceChanged from None
-            if (daily_stat.st_ino, daily_stat.st_mtime_ns, daily_stat.st_size) != (
-                current_stat.st_ino, current_stat.st_mtime_ns, current_stat.st_size
-            ):
-                raise _DailySourceChanged
+        _check_daily_version(daily_version)
         payload = self._run_json_dict_prompt(
             prompt=prompt,
             timeout=IMPACT_TIMEOUT_SECONDS,
@@ -3078,6 +3113,7 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
         signal: dict[str, Any] | None,
         record_source_state: bool = True,
         force_recompile: bool = False,
+        daily_version: tuple[Path, os.stat_result] | None = None,
     ) -> BriefingUpsertResult:
         self._ensure_dirs()
         if target.domain in {"people", "projects"}:
@@ -3164,6 +3200,7 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
                 return BriefingUpsertResult(path=rel_path, written=False)
             self._check_pages_per_pass_budget(self._active_pass, rel_path)
             with vault_write_lock(self.vault_path) as lock:
+                _check_daily_version(daily_version)
                 self._snapshot_pass_page(
                     rel_path, before=existing_bytes, after=candidate_bytes
                 )
@@ -3320,6 +3357,7 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
             self._record_human_zone_ambiguous(rel_path)
             raise
         with vault_write_lock(self.vault_path) as lock:
+            _check_daily_version(daily_version)
             try:
                 current_bytes = note_path.read_bytes()
             except FileNotFoundError:

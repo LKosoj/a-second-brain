@@ -159,7 +159,10 @@ def ambiguous_reminder_choices(
     if remainder is None:
         return None
     match = re.match(
-        r"^((?:(?:сегодня|завтра|послезавтра)\s*,?\s*)?(?:в\s+)?\d{1,2}),(\d{2})(?=\s|$)",
+        r"^((?:(?:сегодня|завтра|послезавтра)\s*,?\s*|"
+        r"\d{1,2}\s+(?:" + "|".join(_MONTHS) + r")\s+|"
+        r"во?\s+(?:" + "|".join(_WEEKDAYS) + r")\s+)?"
+        r"(?:в\s+)?\d{1,2}),(\d{2})(?=\s|$)",
         remainder, re.I,
     )
     if match is None:
@@ -192,6 +195,20 @@ def parse_reminder(text: str, now: datetime) -> Reminder | None:
     ):
         return None
 
+    if re.match(
+        r"^(?:\d{1,2}\s+(?:" + "|".join(_MONTHS) + r")|во?\s+(?:"
+        + "|".join(_WEEKDAYS) + r"))\s+в\s+\d{1,2},\d{3,}",
+        remainder, re.I,
+    ):
+        return None
+
+    # Normalize comma minutes after a calendar date or weekday.
+    remainder = re.sub(
+        r"^(\d{1,2}\s+(?:" + "|".join(_MONTHS) + r")|во?\s+(?:"
+        + "|".join(_WEEKDAYS) + r"))\s+в\s+(\d{1,2}),(\d{2})(?!\d)",
+        r"\1 в \2:\3", remainder, flags=re.I,
+    )
+
     # Normalize only the leading time, leaving the task text untouched.
     clock_prefix = re.match(
         r"^((?:(?:сегодня|завтра|послезавтра)\s*,?\s*)?(?:в\s+)?)(\d{1,2})"
@@ -207,7 +224,8 @@ def parse_reminder(text: str, now: datetime) -> Reminder | None:
             + remainder[clock_prefix.end() :]
         )
     remainder = re.sub(
-        r"^(сегодня|завтра|послезавтра)\s+(\d{1,2})(?=\s|$)",
+        r"^(сегодня|завтра|послезавтра)\s+(\d{1,2})(?=\s|$)(?!\s+(?:раз(?:а)?\b|"
+        + "|".join(_MONTHS) + r")\b)",
         r"\1 в \2",
         remainder,
         flags=re.I,
@@ -515,8 +533,14 @@ def add_reminder(
         sent_at=None,
     )
     with _reminders_lock(path):
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(_record_to_dict(record), ensure_ascii=False) + "\n")
+        with path.open("a+b") as handle:
+            handle.seek(0, 2)
+            if handle.tell():
+                handle.seek(-1, 2)
+                if handle.read(1) != b"\n":
+                    handle.write(b"\n")
+            line = json.dumps(_record_to_dict(record), ensure_ascii=False) + "\n"
+            handle.write(line.encode("utf-8"))
     return record
 
 

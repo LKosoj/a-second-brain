@@ -45,9 +45,9 @@ def _today() -> datetime:
 
 
 def _is_editable(message: Message) -> bool:
-    """Plain text or a photo caption; "/..." edits are not entries."""
+    """Plain text or a photo caption."""
     if message.text:
-        return not message.text.startswith("/")
+        return True
     return bool(message.photo)
 
 

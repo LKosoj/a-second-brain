@@ -225,6 +225,11 @@ class DailyWorkflow:
             phase_name="execute",
             retry_on_parse_error=False,
         )
+        if execute_data.get("error") or not all(
+            isinstance(execute_data.get(key), list)
+            for key in ("tasks_created", "thoughts_saved", "crm_updated")
+        ):
+            raise ValueError("Некорректный результат обработки записей")
         self._execute_data = execute_data
         self._host._reconcile_capture_todoist_tasks(capture_data, execute_data, day)
         pending = Counter(

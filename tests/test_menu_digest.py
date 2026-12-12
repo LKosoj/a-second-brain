@@ -1394,3 +1394,38 @@ def test_jobhealthenable_callback_data_fits_telegram_limit(tmp_path: Path) -> No
 
     assert len(enable) == len(names)
     assert all(len((d or "").encode()) <= 64 for d in data)
+
+
+async def test_weekly_open_sends_selected_file_without_confirmation(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        menu_handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    chat_id = 900077
+    session = get_dashboard_session(chat_id)
+    rel_path = "compiled/topics/aurora.md"
+    session.weekly_review = _empty_weekly_review(review_pick=(rel_path, "Аврора"))
+    target = tmp_path / rel_path
+    target.parent.mkdir(parents=True)
+    target.write_text("Страница")
+    bot = SimpleNamespace(send_document=AsyncMock())
+    mark = AsyncMock()
+    monkeypatch.setattr(menu_handler, "mark_page_human_reviewed", mark)
+    query = FakeCallbackQuery(
+        f"menu:weeklyopen:{page_fingerprint(rel_path)}", chat_id, message_id=42
+    )
+    await menu_handler.handle_menu_callback(query, bot=bot, state=AsyncMock())
+    assert bot.send_document.await_count == 1
+    assert mark.await_count == 0
+    stale = FakeCallbackQuery("menu:weeklyopen:deadbeef", chat_id, message_id=42)
+    await menu_handler.handle_menu_callback(stale, bot=bot, state=AsyncMock())
+    assert bot.send_document.await_count == 1
+    assert stale.answer_calls[0][1] is True
+    target.unlink()
+    query = FakeCallbackQuery(
+        f"menu:weeklyopen:{page_fingerprint(rel_path)}", chat_id, message_id=42
+    )
+    await menu_handler.handle_menu_callback(query, bot=bot, state=AsyncMock())
+    assert bot.send_document.await_count == 1
+    assert query.answer_calls

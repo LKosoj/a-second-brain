@@ -90,6 +90,7 @@ class CalendarResult:
     events: tuple[CalendarEvent, ...]
     # "" means success; otherwise a short code with no URL in it.
     error: str = ""
+    partial: bool = False
 
 
 _downloading = threading.local()
@@ -429,7 +430,14 @@ def parse_ics(text: str, day: date, tz: tzinfo | None) -> list[CalendarEvent]:
     Pure: no network, no clock. All-day events come last. A broken event is
     skipped and the rest still work.
     """
+    return _parse_ics_result(text, day, tz)[0]
+
+
+def _parse_ics_result(
+    text: str, day: date, tz: tzinfo | None
+) -> tuple[list[CalendarEvent], bool]:
     raw_events = _collect_events(text)
+    partial = len(raw_events) > MAX_EVENTS
 
     # RECURRENCE-ID marks a moved or edited single occurrence of a series: the
     # series must not also produce the original one.
@@ -450,6 +458,7 @@ def parse_ics(text: str, day: date, tz: tzinfo | None) -> list[CalendarEvent]:
     for props in raw_events[:MAX_EVENTS]:
         if _monotonic() > deadline:
             logger.warning("Calendar parsing stopped: time budget used")
+            partial = True
             break
         status = _first(props, "STATUS")
         if status is not None and status[1].strip().upper() == "CANCELLED":
@@ -461,7 +470,7 @@ def parse_ics(text: str, day: date, tz: tzinfo | None) -> list[CalendarEvent]:
             )
         except (ValueError, TypeError, OverflowError, AssertionError):
             logger.warning("Skipping a calendar event that could not be read")
-    return sorted(events, key=_sort_key)
+    return sorted(events, key=_sort_key), partial
 
 
 # --- fetching --------------------------------------------------------------------
@@ -567,11 +576,11 @@ def fetch_day(
         logger.warning("Calendar feed is not an ICS file")
         return CalendarResult(events=(), error="parse")
     try:
-        events = parse_ics(text, day, owner_tz())
+        events, partial = _parse_ics_result(text, day, owner_tz())
     except Exception:
         logger.warning("Calendar feed could not be parsed")
         return CalendarResult(events=(), error="parse")
-    return CalendarResult(events=tuple(events))
+    return CalendarResult(events=tuple(events), partial=partial)
 
 
 def _reset_cache() -> None:
