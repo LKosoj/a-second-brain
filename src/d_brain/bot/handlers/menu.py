@@ -1,6 +1,7 @@
 """Inline dashboard and file browser handlers."""
 
 import asyncio
+import json
 import logging
 from contextlib import suppress
 from dataclasses import dataclass
@@ -19,6 +20,8 @@ from aiogram.types import CallbackQuery, FSInputFile, Message
 from d_brain.bot.dashboard import (
     DashboardScreen,
     DashboardSession,
+    attention_dates,
+    build_attention_keyboard,
     close_dashboard,
     file_browser_parent_dir,
     file_entries_fingerprint,
@@ -27,6 +30,7 @@ from d_brain.bot.dashboard import (
     page_fingerprint,
     reenable_job_step,
     render_brief_type,
+    render_dashboard,
     render_disabled_steps,
     render_file_directory,
     render_file_roots,
@@ -347,6 +351,54 @@ async def handle_goal_input(message: Message, state: FSMContext) -> None:
 async def _handle_core_callback(ctx: _CallbackContext) -> bool:
     """Handle home, sections, tasks, stats, processing, /do, vaultmap, close."""
     data = ctx.data
+    if data.startswith("menu:attention:"):
+        parts = data.split(":")
+        if len(parts) != 4 or parts[2] not in {"voice", "daily", "todoist"}:
+            await ctx.query.answer("Неизвестный раздел.")
+            return True
+        try:
+            page = max(0, int(parts[3]))
+            kind = parts[2]
+            vault = Path(ctx.settings.vault_path)
+            rows: list[tuple[str, str]] = []
+            if kind == "todoist":
+                try:
+                    raw = await asyncio.to_thread(
+                        (vault / ".session/todoist-retry.json").read_text,
+                        encoding="utf-8",
+                    )
+                except FileNotFoundError:
+                    items = []
+                else:
+                    queue = json.loads(raw)
+                    items = [task["content"] for task in queue["tasks"]]
+                lines = [
+                    f"• {item[:300]}" for item in items[page * 10 : page * 10 + 10]
+                ]
+                title = "Ожидают отправки в Todoist"
+                total = len(items)
+            else:
+                dates = (await asyncio.to_thread(
+                    attention_dates, vault, owner_today().isoformat()
+                ))[kind]
+                total = len(dates)
+                rows = [(f"{day}: {count}", f"menu:daily:{day}")
+                        for day, count in dates[page * 10 : page * 10 + 10]]
+                lines = []
+                title = ("Нераспознанные голосовые" if kind == "voice"
+                         else "Необработанные записи")
+            if not total:
+                lines = ["Нет записей."]
+            await ctx.query.answer()
+            await render_dashboard(
+                ctx.bot, chat_id=ctx.chat_id, session=ctx.session,
+                text=f"**{title}**\n\n" + "\n".join(lines),
+                keyboard=build_attention_keyboard(rows, kind, page, total),
+                preferred_message_id=ctx.message_id,
+            )
+        except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+            await ctx.query.answer("Сведения недоступны.", show_alert=True)
+        return True
     if data == "menu:today" or data.startswith("menu:daily:"):
         raw_day = (
             owner_today().isoformat()

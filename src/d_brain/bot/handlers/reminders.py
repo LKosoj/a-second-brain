@@ -40,8 +40,10 @@ from d_brain.bot.states import (
 from d_brain.clock import owner_now, to_owner
 from d_brain.config import get_settings
 from d_brain.services.reminders import (
+    Reminder,
     ReminderRecord,
     add_reminder,
+    ambiguous_reminder_choices,
     change_reminder,
     is_pending_at,
     is_reminder_request,
@@ -99,9 +101,16 @@ async def create_reminder_from_text(
         m.text is not None and is_reminder_request(m.text) and not is_reply_to_bot(m)
     ),
 )
-async def handle_reminder_text(message: Message) -> None:
+async def handle_reminder_text(
+    message: Message, state: FSMContext | None = None
+) -> None:
     """Parse a "напомни ..." message and save it, or explain why it failed."""
     if not message.text or not message.from_user:
+        return
+
+    if state is not None and await offer_ambiguous_reminder(
+        message, message.text, state
+    ):
         return
 
     # Same shape as text.py: an exception that escapes into aiogram's
@@ -164,6 +173,88 @@ def reminder_confirmation_keyboard(record: ReminderRecord) -> InlineKeyboardMark
     )
 
 
+async def offer_ambiguous_reminder(
+    message: Message, text: str, state: FSMContext, *, caption: str = ""
+) -> bool:
+    choices = ambiguous_reminder_choices(text, to_owner(message.date))
+    if choices is None:
+        return False
+    first, second = choices
+    token = secrets.token_hex(8)
+    await state.clear()
+    entered_at = wait_started_at()
+    await state.update_data(
+        reminder_choice_token=token,
+        reminder_entered_at=entered_at,
+        reminder_choice_text=second.text + (f"\n\n{caption}" if caption else ""),
+        reminder_choice_times=[first.due_at.isoformat(), second.due_at.isoformat()],
+    )
+    await state.set_state(ReminderTimeState.waiting_for_input)
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"{item.due_at:%d.%m %H:%M}",
+                callback_data=f"rem:q:{token}:{index}",
+            )
+        ]
+        for index, item in enumerate((first, second))
+    ]
+    rows.append(
+        [InlineKeyboardButton(text="Отменить", callback_data=f"rem:q:{token}:x")]
+    )
+    await answer_text(
+        message,
+        f"Уточни время для «{second.text}». Выбери вариант или введи "
+        "время вручную; для отмены нажми кнопку или отправь «-».\n"
+        f"Жду до {wait_deadline(entered_at)} по твоему времени.",
+        parse_mode=None,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    return True
+
+
+@router.callback_query(F.data.startswith("rem:q:"))
+async def choose_ambiguous_reminder(query: CallbackQuery, state: FSMContext) -> None:
+    parts = (query.data or "").split(":")
+    data = await state.get_data()
+    if (
+        len(parts) != 4
+        or await state.get_state() != ReminderTimeState.waiting_for_input.state
+        or data.get("reminder_choice_token") != parts[2]
+        or wait_expired(data.get("reminder_entered_at"))
+    ):
+        await query.answer(_STALE)
+        return
+    if parts[3] == "x":
+        await state.clear()
+        await query.answer("Отменено")
+        return
+    if parts[3] not in ("0", "1") or query.message is None:
+        await query.answer(_STALE)
+        return
+    due = datetime.fromisoformat(data["reminder_choice_times"][int(parts[3])])
+    await state.clear()
+    try:
+        record = await asyncio.to_thread(
+            add_reminder,
+            get_settings().vault_path,
+            query.message.chat.id,
+            Reminder(due_at=due, text=data["reminder_choice_text"]),
+            now=_now(),
+        )
+    except Exception:
+        logger.exception("Failed to save reminder choice")
+        await query.answer("Не удалось подтвердить сохранение. Проверь /reminders.")
+        return
+    await query.answer()
+    await answer_text(
+        cast(Message, query.message),
+        format_reminder_confirmation(record),
+        parse_mode=None,
+        reply_markup=reminder_confirmation_keyboard(record),
+    )
+
+
 @router.callback_query(F.data.startswith("rem:w:"))
 async def cancel_reminder_wait(query: CallbackQuery, state: FSMContext) -> None:
     data = await state.get_data()
@@ -176,8 +267,52 @@ async def cancel_reminder_wait(query: CallbackQuery, state: FSMContext) -> None:
     await query.answer("Изменение отменено")
 
 
+def _parse_time_input(text: str, now: datetime) -> Reminder | None:
+    expression = text.strip()
+    parsed = parse_reminder(f"напомни {expression} напоминание", now)
+    if parsed is None and expression and expression[0].isdigit():
+        parsed = parse_reminder(f"напомни в {expression} напоминание", now)
+    return parsed if parsed is not None and parsed.text == "напоминание" else None
+
+
 async def apply_reminder_time(message: Message, text: str, state: FSMContext) -> None:
     data = await state.get_data()
+    if data.get("reminder_choice_token"):
+        expression = text.strip()
+        if expression == "-":
+            await state.clear()
+            await answer_text(message, "Отменено", parse_mode=None)
+            return
+        parsed = _parse_time_input(expression, to_owner(message.date))
+        if parsed is None:
+            await answer_text(
+                message, "Не понял время. Например: завтра в 9:30", parse_mode=None
+            )
+            return
+        await state.clear()
+        try:
+            created = await asyncio.to_thread(
+                add_reminder,
+                get_settings().vault_path,
+                message.chat.id,
+                Reminder(due_at=parsed.due_at, text=data["reminder_choice_text"]),
+                now=to_owner(message.date),
+            )
+        except Exception:
+            logger.exception("Failed to save reminder choice")
+            await answer_text(
+                message,
+                "Не удалось подтвердить сохранение. Проверь /reminders.",
+                parse_mode=None,
+            )
+            return
+        await answer_text(
+            message,
+            format_reminder_confirmation(created),
+            parse_mode=None,
+            reply_markup=reminder_confirmation_keyboard(created),
+        )
+        return
     try:
         pending = await _pending_for_chat(message.chat.id)
         if data.get("reminder_sent"):
@@ -200,12 +335,9 @@ async def apply_reminder_time(message: Message, text: str, state: FSMContext) ->
         await state.clear()
         await answer_text(message, _STALE, parse_mode=None)
         return
-    expression = text.strip()
     now = to_owner(message.date)
-    parsed = parse_reminder(f"напомни {expression} напоминание", now)
-    if parsed is None and expression and expression[0].isdigit():
-        parsed = parse_reminder(f"напомни в {expression} напоминание", now)
-    if parsed is None or parsed.text != "напоминание":
+    parsed = _parse_time_input(text, now)
+    if parsed is None:
         await answer_text(
             message, "Не понял время. Например: завтра в 9:30", parse_mode=None
         )

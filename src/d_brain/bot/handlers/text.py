@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from aiogram import Router
@@ -107,8 +108,32 @@ async def _run_to_thread_with_status(
     return await task, status_message
 
 
+# Captures awaiting classification or link loading, keyed by Telegram message.
+@dataclass
+class _PendingCapture:
+    done: asyncio.Event
+    latest: Message | None = None
+
+
+pending_captures: dict[tuple[int, int], _PendingCapture] = {}
+
+
 @router.message(lambda m: m.text is not None and not m.text.startswith("/"))
 async def handle_text(message: Message) -> None:
+    if not message.from_user or is_reply_to_bot(message):
+        await _handle_text(message)
+        return
+    key = (message.chat.id, message.message_id)
+    pending = _PendingCapture(done=asyncio.Event())
+    pending_captures[key] = pending
+    try:
+        await _handle_text(message)
+    finally:
+        pending.done.set()
+        pending_captures.pop(key, None)
+
+
+async def _handle_text(message: Message) -> None:
     """Handle text messages (excluding commands)."""
     if not message.text or not message.from_user:
         return

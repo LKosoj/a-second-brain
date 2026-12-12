@@ -111,12 +111,18 @@ class ContextPackBuilder:
                 fallback=None,
                 surrender_priority=None,
             ),
-            self._file_section("memory", "MEMORY.md", None),
-            self._file_section("weekly_goals", "goals/3-weekly.md", None),
+            self._file_section(
+                "memory", "MEMORY.md", 30 if daily_snapshot is not None else None
+            ),
+            self._file_section(
+                "weekly_goals", "goals/3-weekly.md",
+                30 if daily_snapshot is not None else None,
+            ),
             self._file_section("monthly_goals", "goals/2-monthly.md", 30),
             self._file_section("yearly_goals", f"goals/{yearly_name}", 30),
             self._file_section(
-                "today_daily", f"daily/{target_day.isoformat()}.md", 30,
+                "today_daily", f"daily/{target_day.isoformat()}.md",
+                None if daily_snapshot is not None else 30,
                 content_override=daily_snapshot,
             ),
             self._file_section(

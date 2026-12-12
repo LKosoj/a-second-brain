@@ -230,3 +230,50 @@ async def test_voice_typing_failure_does_not_stop_download_and_transcription(
     await harness.send_voice()
     assert harness.find_calls == ["бюджет"]
     harness.bot.download_file.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "transcript",
+    [
+        "напомни мне завтра в 9,30 позвонить",
+        "Напомни, пожалуйста, завтра в 9,30 позвонить",
+        "напомни завтра 9,30 позвонить",
+    ],
+)
+async def test_voice_ambiguous_reminder_asks_before_saving(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, transcript: str
+) -> None:
+    from d_brain.bot.handlers import reminders
+    from d_brain.services.reminders import list_pending
+
+    harness = _VoiceHarness(monkeypatch, tmp_path, transcript=transcript)
+    answer = AsyncMock()
+    monkeypatch.setattr(reminders, "answer_text", answer)
+    monkeypatch.setattr(
+        reminders, "get_settings",
+        lambda: SimpleNamespace(vault_path=harness.vault_path),
+    )
+    await harness.send_voice()
+    assert not list_pending(harness.vault_path)
+    assert "позвонить" in answer.await_args.args[1]
+    buttons = answer.await_args.kwargs["reply_markup"].inline_keyboard
+    assert [row[0].text[-5:] for row in buttons[:2]] == ["09:00", "09:30"]
+
+
+async def test_voice_unambiguous_reminder_is_saved(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from d_brain.bot.handlers import reminders
+    from d_brain.services.reminders import list_pending
+
+    harness = _VoiceHarness(
+        monkeypatch, tmp_path, transcript="напомни завтра в 9:30 позвонить"
+    )
+    monkeypatch.setattr(reminders, "answer_text", AsyncMock())
+    monkeypatch.setattr(
+        reminders, "get_settings",
+        lambda: SimpleNamespace(vault_path=harness.vault_path),
+    )
+    await harness.send_voice()
+    saved = list_pending(harness.vault_path)
+    assert len(saved) == 1 and saved[0].text == "позвонить"

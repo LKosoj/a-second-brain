@@ -211,6 +211,10 @@ class CompiledBriefingPassBudgetExceededError(RuntimeError):
     """
 
 
+class _DailySourceChanged(RuntimeError):
+    """The daily source changed while preparing its impact request."""
+
+
 COMPILED_BRIEFING_DOMAINS = (
     "projects",
     "people",
@@ -1323,6 +1327,18 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
         processed = 0
         for index, event in enumerate(selected):
             try:
+                source_path = str(event.get("source_path") or "")
+                if source_path.startswith("daily/"):
+                    token = str(event.get("claim_token") or "")
+                    with self._state_lock():
+                        current = any(
+                            item.get("source_path") == source_path
+                            and item.get("state") == "in_flight"
+                            and item.get("claim_token") == token
+                            for item in self._load_queue()
+                        )
+                    if not current:
+                        continue
                 result = self.refresh_after_write(
                     source_path=str(event.get("source_path") or ""),
                     source_excerpt=str(event.get("source_excerpt") or ""),
@@ -1355,6 +1371,13 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
                 raise
             if on_event_processed is not None:
                 on_event_processed()
+            if result.get("source_changed"):
+                self._release_claimed_queue_event(
+                    event,
+                    attempts=int(event.get("attempts") or 0),
+                    due_at=now_ts,
+                )
+                continue
             updated_paths.extend(str(path) for path in result.get("updated", []))
             if result.get("budget_exhausted"):
                 # ТЗ 5.5 inv 7 / G3: budget exhaustion is a normal
@@ -2234,6 +2257,15 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
         if not self.is_available():
             return {"available": False, "updated": [], "errors": ["ai-cli-unavailable"]}
 
+        daily_path = (
+            self._resolve_lint_source_path(source_rel_path)
+            if source_rel_path.startswith("daily/")
+            else None
+        )
+        try:
+            daily_version = (daily_path, daily_path.stat()) if daily_path else None
+        except FileNotFoundError:
+            daily_version = None
         excerpt = self._source_excerpt(source_rel_path, source_excerpt)
         if not excerpt:
             return {"available": False, "updated": [], "errors": ["empty-source"]}
@@ -2251,7 +2283,12 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
                 source_excerpt=excerpt,
                 signal=signal,
                 max_updates=max_updates,
+                daily_version=daily_version,
             )
+        except _DailySourceChanged:
+            return {
+                "available": True, "updated": [], "errors": [], "source_changed": True
+            }
         except CompiledBriefingPassBudgetExceededError:
             # ТЗ 5.5 inv 7 / G3: budget exhaustion ends this pass's work on
             # this source normally, it is not an error -- a dedicated
@@ -2777,6 +2814,7 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
         source_excerpt: str,
         signal: dict[str, Any] | None,
         max_updates: int,
+        daily_version: tuple[Path, os.stat_result] | None = None,
     ) -> list[CompiledBriefingTarget]:
         """Impact stage (ТЗ 5.2 step 1), despite the ``_resolve_*`` name.
 
@@ -2798,6 +2836,16 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
             catalog=catalog,
             max_updates=max_updates,
         )
+        if daily_version is not None:
+            daily_path, daily_stat = daily_version
+            try:
+                current_stat = daily_path.stat()
+            except FileNotFoundError:
+                raise _DailySourceChanged from None
+            if (daily_stat.st_ino, daily_stat.st_mtime_ns, daily_stat.st_size) != (
+                current_stat.st_ino, current_stat.st_mtime_ns, current_stat.st_size
+            ):
+                raise _DailySourceChanged
         payload = self._run_json_dict_prompt(
             prompt=prompt,
             timeout=IMPACT_TIMEOUT_SECONDS,
@@ -5468,11 +5516,19 @@ class CompiledBriefingService(CompiledRendererMixin, CompiledQueueMixin):
 
     def _source_excerpt(self, source_rel_path: str, source_excerpt: str) -> str:
         clipped = compiled_page.clip(source_excerpt, MAX_SOURCE_EXCERPT_CHARS)
-        if clipped:
+        if clipped and not (
+            source_rel_path.startswith("daily/") and DAILY_ENTRY_MARK_RE.match(clipped)
+        ):
             return clipped
         source_path = self._resolve_lint_source_path(source_rel_path)
         if source_path is None or not source_path.exists():
             return ""
+        if clipped:
+            source_text = source_path.read_text(encoding="utf-8", errors="replace")
+            comparison = clipped.removesuffix("\n...[truncated]")
+            if comparison in source_text:
+                return clipped
+            return compiled_page.clip(source_text, MAX_SOURCE_EXCERPT_CHARS)
         return compiled_page.clip(
             source_path.read_text(encoding="utf-8", errors="replace"),
             MAX_SOURCE_EXCERPT_CHARS,

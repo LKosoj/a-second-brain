@@ -684,3 +684,136 @@ async def test_delivery_button_pressed_before_send_returns(
     else:
         await handler.apply_reminder_time(message, "через 1 час", state)
         assert list_pending(tmp_path)[0].due_at == NOW + timedelta(hours=1)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_time_requires_choice_and_old_button_is_stale(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    state = State({})
+    message = SimpleNamespace(chat=SimpleNamespace(id=1), date=NOW)
+    answer = AsyncMock()
+    monkeypatch.setattr(handler, "answer_text", answer)
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    monkeypatch.setattr(handler, "_now", lambda: NOW)
+    assert await handler.offer_ambiguous_reminder(
+        message, "напомни завтра в 9,30 позвонить", state
+    )
+    assert not list_pending(tmp_path)
+    markup = answer.await_args.kwargs["reply_markup"]
+    assert [row[0].text[-5:] for row in markup.inline_keyboard[:2]] == [
+        "09:00",
+        "09:30",
+    ]
+    callback = SimpleNamespace(
+        data=markup.inline_keyboard[1][0].callback_data,
+        message=message,
+        answer=AsyncMock(),
+    )
+    await handler.choose_ambiguous_reminder(callback, state)
+    assert len(list_pending(tmp_path)) == 1
+    assert list_pending(tmp_path)[0].text == "позвонить"
+    await handler.choose_ambiguous_reminder(callback, state)
+    assert len(list_pending(tmp_path)) == 1
+    callback.answer.assert_awaited_with(handler._STALE)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_time_can_be_cancelled_or_entered_manually(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    state = State({})
+    message = SimpleNamespace(chat=SimpleNamespace(id=1), date=NOW)
+    monkeypatch.setattr(handler, "answer_text", AsyncMock())
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    await handler.offer_ambiguous_reminder(message, "напомни завтра в 9,30 дело", state)
+    await handler.apply_reminder_time(message, "-", state)
+    assert not list_pending(tmp_path)
+    await handler.offer_ambiguous_reminder(message, "напомни завтра в 9,30 дело", state)
+    await handler.apply_reminder_time(message, "завтра в 10", state)
+    assert len(list_pending(tmp_path)) == 1
+    assert list_pending(tmp_path)[0].text == "дело"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_double_choice_saves_once(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+
+    state = FSMContext(
+        storage=MemoryStorage(), key=StorageKey(bot_id=1, chat_id=1, user_id=1)
+    )
+    message = SimpleNamespace(chat=SimpleNamespace(id=1), date=NOW)
+    answer = AsyncMock()
+    monkeypatch.setattr(handler, "answer_text", answer)
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    monkeypatch.setattr(handler, "_now", lambda: NOW)
+    await handler.offer_ambiguous_reminder(message, "напомни завтра в 9,30 дело", state)
+    button = answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    callbacks = [
+        SimpleNamespace(data=button.callback_data, message=message, answer=AsyncMock())
+        for _ in range(2)
+    ]
+    await asyncio.gather(
+        *(handler.choose_ambiguous_reminder(callback, state) for callback in callbacks)
+    )
+    assert len(list_pending(tmp_path)) == 1
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_choice_reports_save_error(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    state = State({})
+    message = SimpleNamespace(chat=SimpleNamespace(id=1), date=NOW)
+    answer = AsyncMock()
+    monkeypatch.setattr(handler, "answer_text", answer)
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    await handler.offer_ambiguous_reminder(message, "напомни завтра в 9,30 дело", state)
+    button = answer.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    callback = SimpleNamespace(
+        data=button.callback_data, message=message, answer=AsyncMock()
+    )
+    def fail(*args, **kwargs):
+        raise OSError("save failed")
+
+    monkeypatch.setattr(handler, "add_reminder", fail)
+    await handler.choose_ambiguous_reminder(callback, state)
+    assert "Не удалось" in callback.answer.await_args.args[0]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "напомни мне завтра в 9,30 позвонить",
+        "Напомни, пожалуйста, завтра в 9,30 позвонить",
+        "напомни завтра 9,30 позвонить",
+    ],
+)
+async def test_ambiguous_time_with_intro_words_requires_choice(phrase, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    state = State({})
+    message = SimpleNamespace(chat=SimpleNamespace(id=1), date=NOW)
+    answer = AsyncMock()
+    monkeypatch.setattr(handler, "answer_text", answer)
+    assert await handler.offer_ambiguous_reminder(message, phrase, state)
+    assert "позвонить" in answer.await_args.args[1]
+    buttons = answer.await_args.kwargs["reply_markup"].inline_keyboard
+    assert [row[0].text[-5:] for row in buttons[:2]] == ["09:00", "09:30"]

@@ -913,11 +913,23 @@ class VaultStorage:
                             content.encode("utf-8")
                         ).newline.decode("ascii")
                         before = before.rstrip("\r\n") + newline
-                    self._write_daily_markdown(file_path, before + after, lock)
+                    updated = before + after
+                    self._write_daily_markdown(file_path, updated, lock)
+                    source_excerpt = next(
+                        (
+                            updated[remaining.start : remaining.end].strip()
+                            for remaining in reversed(self._entry_blocks(updated))
+                            if remaining.entry_type != "d-brain"
+                        ),
+                        "",
+                    )
                     break
                 else:
                     return "missing"
-        self._post_daily_write(file_path, refresh_qmd=True, refresh_compiled=False)
+        self._post_daily_write(
+            file_path, refresh_qmd=True, refresh_compiled=True,
+            source_excerpt=source_excerpt,
+        )
         return "deleted"
 
     def _refresh_compiled_briefings(

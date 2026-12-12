@@ -1591,6 +1591,11 @@ class CliProcessor:
         pack = ContextPackBuilder(self.vault_path).build(
             target_day, daily_snapshot=daily_snapshot
         )
+        if consumer == "capture" and pack.over_budget:
+            raise ValueError(
+                "Дневник не помещается в доступный объём контекста; "
+                "обработка отложена"
+            )
         self._touch_memory_paths(*pack.loaded_paths)
         logger.info(
             "Injected vault context consumer=%s bytes=%s budget=%s collapsed=%s "
@@ -2461,7 +2466,8 @@ class CliProcessor:
             entry = entries[position]
             if (
                 isinstance(entry, dict)
-                and entry.get("skip_reason") == "missing_task_content"
+                and entry.get("skip_reason")
+                in {"missing_task_content", "invalid_classification"}
             ):
                 continue
             raw = raw_entries[raw_index]
@@ -3377,7 +3383,10 @@ or recent vault notes before answering instead of guessing.
 
         # Tasks not delivered stay visible in the day's record, not only in
         # execute.json: the owner reads this block.
-        pending_count = len(self._load_pending_todoist_tasks())
+        pending_count = len(
+            self._json_dict_list(execute_data, "tasks_pending")
+            if "tasks_pending" in execute_data else self._load_pending_todoist_tasks()
+        )
         if pending_count:
             pending_label = (
                 "Не отправлено в Todoist (ждёт повтора)"
@@ -5306,6 +5315,9 @@ vault answer artifacts, such as matplotlib charts, is allowed.
     ) -> dict[str, Any]:
         """Run scheduled processing while the full-cycle lock is held."""
         cycle_started = time.time()
+        previous_pending_count = len(
+            (previous_daily or {}).get("execute_data", {}).get("tasks_pending", [])
+        )
         today = day or owner_today()
         # Pins the cycle day for entrypoints dispatched generically by name
         # (``_run_control_plane_maintenance_workflow``, e.g.
@@ -5347,6 +5359,9 @@ vault answer artifacts, such as matplotlib charts, is allowed.
             if not self._carried_unconfirmed_tasks and carried:
                 retry_later["execute_data"]["tasks_unconfirmed"] = []
             self._carried_unconfirmed_tasks = []
+        daily_pending = len(
+            daily_result.get("execute_data", {}).get("tasks_pending", [])
+        )
         if queued:
             remaining = {
                 task_identity(task) for task in self._load_pending_todoist_tasks()
@@ -5472,6 +5487,47 @@ vault answer artifacts, such as matplotlib charts, is allowed.
                 self._settle_retries(previous_daily, audit)
             self._settle_retries(daily_result, audit)
             self._settle_retries(retry_later, audit)
+
+        def update_report(report: str, data: dict[str, Any]) -> str:
+            if not report:
+                return report
+            created = len(data.get("tasks_created", []))
+            pending = len(data.get("tasks_pending", []))
+            unconfirmed = len(data.get("tasks_unconfirmed", []))
+            if self.content_language == "ru":
+                return (
+                    "Отчёт составлен до повторной отправки в Todoist.\n\n"
+                    f"{report}\n\n"
+                    "**Итог после повторной отправки:**\n"
+                    f"Создано задач: {created}; осталось в очереди: {pending}; "
+                    f"не подтверждено: {unconfirmed}."
+                )
+            return (
+                "Report prepared before the Todoist retry.\n\n"
+                f"{report}\n\n"
+                "**Final result after retry:**\n"
+                f"Tasks created: {created}; pending: {pending}; "
+                f"unconfirmed: {unconfirmed}."
+            )
+
+        previous_data = (previous_daily or {}).get("execute_data", {})
+        if (
+            previous_daily
+            and len(previous_data.get("tasks_pending", [])) != previous_pending_count
+        ):
+            self._write_reflect_daily_block(today - timedelta(days=1), previous_data)
+            previous_daily["report"] = update_report(
+                str(previous_daily.get("report", "")), previous_data
+            )
+        daily_data = daily_result.get("execute_data", {})
+        if len(daily_data.get("tasks_pending", [])) != daily_pending:
+            self._write_session_json("execute.json", daily_result["execute_data"])
+            self._write_reflect_daily_block(today, daily_result["execute_data"])
+            daily_result["report"] = update_report(
+                str(daily_result.get("report", "")), daily_data
+            )
+            if "error" not in daily_result:
+                reports[0] = update_report(daily_report, daily_data)
 
         retry_data = retry_later["execute_data"]
         combined_report = self._combine_reports(*reports)

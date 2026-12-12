@@ -368,3 +368,15 @@ def test_context_pack_hook_survives_invalid_timezone_in_dotenv(
     # The failure must come from the missing manifest, not the bad zone.
     assert "vault-manifest.json is missing" in capsys.readouterr().err
     clock._reset_for_tests()
+
+
+def test_capture_snapshot_is_never_collapsed_and_counts_utf8_bytes(
+    tmp_path: Path, write_vault_manifest
+) -> None:
+    vault = _create_vault(tmp_path, write_vault_manifest, budget=1100)
+    snapshot = "Ж" * 1000
+    pack = ContextPackBuilder(vault).build(date(2026, 7, 29), daily_snapshot=snapshot)
+    assert snapshot in pack.text
+    assert "today_daily" not in pack.collapsed_sections
+    assert pack.over_budget
+    assert pack.byte_count == len(pack.text.encode("utf-8"))

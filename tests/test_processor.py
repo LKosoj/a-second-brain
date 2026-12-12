@@ -3401,3 +3401,99 @@ def test_legacy_retry_does_not_move_relative_deadline(tmp_path, monkeypatch, due
     assert "dueString" not in sent[0]
     assert sent[1]["dueString"] == "2027-01-02"
     assert processor._load_pending_todoist_tasks() == queued
+
+
+def test_unchanged_previous_day_summary_is_not_rewritten(tmp_path, monkeypatch):
+    processor = _todoist_processor(tmp_path)
+    previous = {"execute_data": {"tasks_pending": [{"content": "Старая"}]}}
+    writes = []
+    monkeypatch.setattr(processor, "process_daily", lambda *a, **k: {"report": ""})
+    monkeypatch.setattr(processor, "_safe_audit_cycle_result", lambda **kw: {})
+    monkeypatch.setattr(
+        processor, "_run_control_plane_maintenance_workflow", lambda *a: {}
+    )
+    monkeypatch.setattr(processor, "_refresh_qmd_index", lambda: None)
+    monkeypatch.setattr(
+        processor, "_write_reflect_daily_block", lambda *a: writes.append(a)
+    )
+    processor._run_scheduled_cycle_locked(date(2026, 4, 4), previous_daily=previous)
+    assert writes == []
+
+
+@pytest.mark.parametrize("delivered", [1, 2])
+def test_cycle_persists_settled_tasks_to_daily_and_session(
+    tmp_path, monkeypatch, delivered
+):
+    processor = _todoist_processor(tmp_path)
+    _write_vault_manifest(processor.vault_path)
+    day = date(2026, 4, 4)
+    pending = [{"content": "А"}, {"content": "Б"}]
+    data = {
+        "tasks_pending": pending.copy(), "tasks_created": [],
+        "deferred_task_entries": ["а", "б"],
+        "entry_counts": {"reviewed": 2, "processed": 0, "skipped": 0, "deferred": 2},
+    }
+    daily = {"execute_data": data, "processed_entries": 0, "report": "Старый отчёт"}
+    audit = {"retried_pending": pending[:delivered], "tasks_created": [
+        {"content": task["content"], "id": str(i)}
+        for i, task in enumerate(pending[:delivered])
+    ]}
+    monkeypatch.setattr(processor, "process_daily", lambda *a, **k: daily)
+    monkeypatch.setattr(processor, "_safe_audit_cycle_result", lambda **kw: audit)
+    monkeypatch.setattr(
+        processor, "_run_control_plane_maintenance_workflow", lambda *a: {}
+    )
+    monkeypatch.setattr(processor, "_refresh_qmd_index", lambda: None)
+    monkeypatch.setattr(
+        processor, "_verify_scheduled_cycle_artifacts", lambda *a, **k: []
+    )
+    result = processor._run_scheduled_cycle_locked(day)
+    for report in (result["report"], result["daily"]["report"]):
+        assert "Старый отчёт" in report
+        assert "составлен до повторной отправки" in report
+        assert f"Создано задач: {delivered}" in report
+        assert f"осталось в очереди: {2 - delivered}" in report
+        assert "не подтверждено: 0" in report
+    saved = json.loads((processor.vault_path / ".session/execute.json").read_text())
+    assert saved["entry_counts"]["processed"] == delivered
+    assert len(saved["tasks_pending"]) == 2 - delivered
+    text = (processor.vault_path / "daily" / f"{day}.md").read_text()
+    assert f"Создано задач:** {delivered}" in text
+    assert text.count("Обработка d-brain") == 1
+    assert ("ждёт повтора" in text) == (delivered == 1)
+
+
+def test_previous_day_report_reflects_retry(tmp_path, monkeypatch):
+    processor = _todoist_processor(tmp_path)
+    _write_vault_manifest(processor.vault_path)
+    previous = {
+        "report": "Вчерашний отчёт",
+        "execute_data": {
+            "tasks_pending": [{"content": "А"}],
+            "tasks_created": [],
+            "deferred_task_entries": ["а"],
+            "entry_counts": {
+                "reviewed": 1, "processed": 0, "skipped": 0, "deferred": 1
+            },
+        },
+    }
+    audit = {
+        "retried_pending": [{"content": "А"}],
+        "tasks_unconfirmed": [{"content": "А"}],
+    }
+    monkeypatch.setattr(
+        processor, "process_daily", lambda *a, **k: {"report": "Сегодня"}
+    )
+    monkeypatch.setattr(processor, "_safe_audit_cycle_result", lambda **kw: audit)
+    monkeypatch.setattr(
+        processor, "_run_control_plane_maintenance_workflow", lambda *a: {}
+    )
+    monkeypatch.setattr(processor, "_refresh_qmd_index", lambda: None)
+    monkeypatch.setattr(
+        processor, "_verify_scheduled_cycle_artifacts", lambda *a, **k: []
+    )
+    processor._run_scheduled_cycle_locked(date(2026, 4, 4), previous_daily=previous)
+    report = previous["report"]
+    assert "Вчерашний отчёт" in report
+    assert "составлен до повторной отправки" in report
+    assert "Создано задач: 0; осталось в очереди: 0; не подтверждено: 1" in report

@@ -16,6 +16,7 @@ from d_brain.bot.handlers.reminders import (
     apply_reminder_time,
     create_reminder_from_text,
     format_reminder_confirmation,
+    offer_ambiguous_reminder,
     reminder_confirmation_keyboard,
 )
 from d_brain.bot.handlers.why import process_why_request
@@ -235,10 +236,13 @@ async def handle_voice(
         caption = scrub_secrets(getattr(message, "caption", None) or "")[0]
         content = f"{transcript}\n\n{caption}" if caption else transcript
 
-        if (initial_state is not None and state is not None
+        if (
+            initial_state is not None
+            and state is not None
             and await state.get_state() == initial_state
             and await state.get_data() == initial_data
-            and await _route_voice_to_wait_state(message, transcript, state)):
+            and await _route_voice_to_wait_state(message, transcript, state)
+        ):
             return
 
         if is_reply_to_bot(message):
@@ -248,6 +252,10 @@ async def handle_voice(
         reminder_note = ""
         # A forwarded recording is someone else's, so never a reminder.
         if message.forward_origin is None and is_reminder_request(transcript):
+            if state is not None and await offer_ambiguous_reminder(
+                message, transcript, state, caption=caption or ""
+            ):
+                return
             try:
                 record = await create_reminder_from_text(
                     message, transcript, caption=caption

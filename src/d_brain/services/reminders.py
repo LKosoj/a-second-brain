@@ -54,7 +54,7 @@ _LEADING_FILLER_RE = re.compile(
 )
 
 _RELATIVE_RE = re.compile(
-    r"^через\s+(\d+)\s+(\w+)(?:\s+(?:и\s+)?(\d+)\s+минут[ауы]?\b)?[,;:]?\s*",
+    r"^через\s+(\d+)\s+(\w+)(?:\s+(?:и\s+)?(\d+)\s+(?:минут[ауы]?|мин)\b)?[,;:]?\s*",
     re.IGNORECASE,
 )
 
@@ -144,6 +144,33 @@ def _clock(hour_group: str | None, minute_group: str | None) -> tuple[int, int]:
     return hour, minute
 
 
+def _reminder_remainder(text: str) -> str | None:
+    text = text.strip()
+    trigger = _TRIGGER_RE.match(text)
+    if trigger is None:
+        return None
+    return _LEADING_FILLER_RE.sub("", text[trigger.end():], count=1)
+
+
+def ambiguous_reminder_choices(
+    text: str, now: datetime
+) -> tuple[Reminder, Reminder] | None:
+    remainder = _reminder_remainder(text)
+    if remainder is None:
+        return None
+    match = re.match(
+        r"^((?:(?:сегодня|завтра|послезавтра)\s*,?\s*)?(?:в\s+)?\d{1,2}),(\d{2})(?=\s|$)",
+        remainder, re.I,
+    )
+    if match is None:
+        return None
+    first = parse_reminder("напомни " + match.group(1) + remainder[match.end():], now)
+    second = parse_reminder("напомни " + remainder, now)
+    if first is None or second is None or first.due_at == second.due_at:
+        return None
+    return first, second
+
+
 def parse_reminder(text: str, now: datetime) -> Reminder | None:
     """Parse a Russian "напомни ..." phrase into a due time and task text.
 
@@ -156,11 +183,41 @@ def parse_reminder(text: str, now: datetime) -> Reminder | None:
     bare "в HH(:MM)" (rolled to tomorrow if that time has already passed
     today).
     """
-    trigger_match = _TRIGGER_RE.match(text.strip())
-    if trigger_match is None:
+    remainder = _reminder_remainder(text)
+    if remainder is None:
         return None
-    remainder = text.strip()[trigger_match.end() :]
-    remainder = _LEADING_FILLER_RE.sub("", remainder, count=1)
+    if re.match(
+        r"^(?:(?:сегодня|завтра|послезавтра)\s*,?\s*)?(?:в\s+)?\d{1,2},\d{3,}",
+        remainder, re.I,
+    ):
+        return None
+
+    # Normalize only the leading time, leaving the task text untouched.
+    clock_prefix = re.match(
+        r"^((?:(?:сегодня|завтра|послезавтра)\s*,?\s*)?(?:в\s+)?)(\d{1,2})"
+        r"(?:,(\d{2})(?!\d)|\s*ч(?:ас(?:а|ов)?)?\s*(\d{1,2})\s*мин(?:ут[ауы]?)?\b)"
+        r"(?:\s+(утра|утром)\b)?\s*",
+        remainder,
+        re.I,
+    )
+    if clock_prefix:
+        minute = clock_prefix.group(3) or clock_prefix.group(4)
+        remainder = (
+            f"{clock_prefix.group(1)}{clock_prefix.group(2)}:{int(minute):02d} "
+            + remainder[clock_prefix.end() :]
+        )
+    remainder = re.sub(
+        r"^(сегодня|завтра|послезавтра)\s+(\d{1,2})(?=\s|$)",
+        r"\1 в \2",
+        remainder,
+        flags=re.I,
+    )
+    remainder = re.sub(
+        r"^((?:(?:сегодня|завтра|послезавтра)\s*,?\s*)?в\s+\d{1,2}(?::\d{2})?)\s+(?:утра|утром)\b",
+        r"\1",
+        remainder,
+        flags=re.I,
+    )
 
     expanded_clock = re.match(
         r"^((?:сегодня|завтра|послезавтра)\s*,?\s+)?в\s+(\d{1,2})"

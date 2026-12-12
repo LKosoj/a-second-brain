@@ -213,6 +213,7 @@ def test_handle_text_routes_questions_to_answer_path(
     class FakeMessage:
         text = "Какие приоритеты на эту неделю?"
         from_user = FakeUser()
+        chat = SimpleNamespace(id=42)
         date = FakeDate()
         message_id = 100
 
@@ -321,6 +322,7 @@ def test_handle_text_excludes_inline_chart_image_from_answer_files(
     class FakeMessage:
         text = "Какие приоритеты на эту неделю?"
         from_user = FakeUser()
+        chat = SimpleNamespace(id=42)
         date = FakeDate()
         message_id = 100
 

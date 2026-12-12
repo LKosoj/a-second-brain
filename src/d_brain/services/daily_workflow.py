@@ -197,7 +197,15 @@ class DailyWorkflow:
         self._host._exclude_changed_capture_entries(day, capture_data, snapshot)
         entries = self._host._json_dict_list(capture_data, "entries")
         missing_tasks = 0
+        invalid_categories = 0
         for entry in entries:
+            if entry.get("classification") not in (
+                "task", "idea", "reflection", "learning", "project",
+                "crm_update", "skip",
+            ):
+                entry["classification"] = "skip"
+                entry["skip_reason"] = "invalid_classification"
+                invalid_categories += 1
             if (
                 str(entry.get("classification")).strip() == "task"
                 and (not isinstance(entry.get("task_content"), str)
@@ -206,7 +214,7 @@ class DailyWorkflow:
                 entry["classification"] = "skip"
                 entry["skip_reason"] = "missing_task_content"
                 missing_tasks += 1
-        if missing_tasks:
+        if missing_tasks or invalid_categories:
             self._host._recompute_capture_stats(capture_data)
         claimed_entries = self._host._claim_capture_entries(
             day, capture_data, snapshot=snapshot
@@ -225,7 +233,10 @@ class DailyWorkflow:
         )
         deferred = sum(
             entry.get("skip_reason")
-            in {"entry_changed_or_unrecognized", "missing_task_content"}
+            in {
+                "entry_changed_or_unrecognized", "missing_task_content",
+                "invalid_classification",
+            }
             for entry in entries
         )
         skipped = (

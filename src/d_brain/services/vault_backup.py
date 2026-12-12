@@ -129,6 +129,8 @@ class EncryptedVaultBackupService:
         )
         try:
             stats = self._encrypt_vault_stream(descriptor)
+            if stats.files == 0:
+                raise RuntimeError("Vault snapshot contains no files")
             self._verify_encrypted_archive(partial_path)
             if not partial_path.exists() or partial_path.stat().st_size == 0:
                 raise RuntimeError("GPG produced an empty vault snapshot")
@@ -432,17 +434,39 @@ class EncryptedVaultBackupService:
         return digest.hexdigest()
 
     def verify_latest_snapshot(self) -> VaultBackupVerifyResult:
+        snapshots = list(self.backup_dir.glob("vault-*.tar.gz.gpg"))
+        snapshot = (
+            max(snapshots, key=lambda path: path.stat().st_mtime) if snapshots else None
+        )
+        if snapshot is None:
+            raise VaultBackupVerifyError("no snapshots found")
+        verified = False
+        try:
+            result = self._verify_snapshot(snapshot)
+            verified = result.decrypted
+            return result
+        finally:
+            if snapshot is not None:
+                manifest_path = Path(f"{snapshot}.manifest.json")
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if isinstance(manifest, dict):
+                        manifest["verified"] = verified
+                        atomic_write_file_text(
+                            manifest_path,
+                            json.dumps(manifest) + "\n",
+                            new_file_mode=0o600,
+                        )
+                except (OSError, ValueError):
+                    pass
+
+    def _verify_snapshot(self, snapshot: Path) -> VaultBackupVerifyResult:
         """Check the newest snapshot as far as this host's keys allow.
 
         Without a secret key (the intended setup) decryption is impossible, so
         only checksum, OpenPGP structure and the recipient key are checked.
         """
 
-        # By mtime: "...Z-1" sorts before "...Z" by name.
-        snapshots = list(self.backup_dir.glob("vault-*.tar.gz.gpg"))
-        if not snapshots:
-            raise VaultBackupVerifyError("no snapshots found")
-        snapshot = max(snapshots, key=lambda path: path.stat().st_mtime)
         warnings: list[str] = []
 
         digest = self._sha256(snapshot)
@@ -483,6 +507,9 @@ class EncryptedVaultBackupService:
         else:
             warnings.append("recipient key id is hidden in the snapshot: not compared")
 
+        if self._manifest_files(snapshot) == 0:
+            raise VaultBackupVerifyError("vault snapshot manifest reports no files")
+
         unverified = "no secret key on this host"
         if self._has_secret_key():
             try:
@@ -507,6 +534,8 @@ class EncryptedVaultBackupService:
     def _verified_result(
         self, snapshot: Path, digest: str, files: int, warnings: list[str]
     ) -> VaultBackupVerifyResult:
+        if files == 0:
+            raise VaultBackupVerifyError("vault snapshot contains no files")
         manifest_files = self._manifest_files(snapshot)
         if manifest_files is None:
             warnings.append("manifest is missing: file count was not compared")

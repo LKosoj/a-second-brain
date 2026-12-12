@@ -689,3 +689,35 @@ def test_spaced_minutes_do_not_consume_task_numbers() -> None:
         result = parse_reminder(f"напомни {phrase} позвонить", now)
         assert result is not None and result.due_at.minute == 30
         assert result.text == "позвонить"
+
+
+def test_spoken_clock_forms_are_consumed() -> None:
+    from datetime import datetime
+
+    from d_brain.services.reminders import parse_reminder
+
+    now = datetime(2026, 12, 12, 12)
+    cases = {
+        "завтра 18": (13, 18, 0),
+        "завтра в 9,30": (13, 9, 30),
+        "завтра в 10 ч 30 мин": (13, 10, 30),
+        "через 1 час и 30 мин": (12, 13, 30),
+        "завтра в 9:30 утра": (13, 9, 30),
+    }
+    for phrase, expected in cases.items():
+        result = parse_reminder(f"напомни {phrase} позвонить", now)
+        assert result is not None
+        assert (result.due_at.day, result.due_at.hour, result.due_at.minute) == expected
+        assert result.text == "позвонить"
+    for phrase in ("завтра в 25,30", "завтра в 10 ч 70 мин"):
+        assert parse_reminder(f"напомни {phrase} позвонить", now) is None
+
+
+def test_extra_comma_minute_digit_is_rejected() -> None:
+    from datetime import datetime
+
+    from d_brain.services.reminders import parse_reminder
+
+    now = datetime(2026, 12, 12, 12)
+    assert parse_reminder("напомни завтра в 9,300 позвонить", now) is None
+    assert parse_reminder("напомни завтра 9,300 позвонить", now) is None

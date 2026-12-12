@@ -419,7 +419,8 @@ def test_build_stats_text_uses_capture_counts_only(tmp_path: Path) -> None:
 
     assert "🎤 Голосовые: 1" in text
     assert "📄 Документы: 1" in text
-    assert "Всего записей: **2**" in text
+    assert "Получено сообщений: **2**" in text
+    assert "Сохранено записей: **0**" in text
     assert "command" not in text
 
 
@@ -500,5 +501,8 @@ def test_stats_pending_days_and_backup_states(tmp_path, monkeypatch):
     import os
 
     os.utime(snapshot, (datetime(2026, 12, 12, tzinfo=UTC).timestamp(),) * 2)
-    assert dashboard._backup_status(backup, True) == "12.12.2026 00:00"
+    assert dashboard._backup_status(backup, True) == (
+        "12.12.2026 00:00, сведения о файлах недоступны, "
+        "проверка содержимого не подтверждена"
+    )
     assert dashboard._backup_status(None, True) == "сведения недоступны"

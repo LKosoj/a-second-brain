@@ -116,6 +116,18 @@ async def handle_edited(message: Message) -> None:
     """Apply an edit of a message the bot has already saved to daily."""
     if not message.from_user:
         return
+    from d_brain.bot.handlers.text import pending_captures
+
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    pending = (
+        pending_captures.get((chat_id, message.message_id))
+        if isinstance(chat_id, int) else None
+    )
+    if pending is not None:
+        pending.latest = message
+        await pending.done.wait()
+        if pending.latest is not message:
+            return
     settings = get_settings()
     user_id = message.from_user.id
     reply = ""
@@ -325,7 +337,7 @@ async def cb_undo(callback: CallbackQuery) -> None:
             _undo_day(parts[2])
             if len(parts) == 4 and parts[1] in ("y", "o") else None
         )
-        if day is None:
+        if day is None or day != _today().date():
             await callback.answer(_STALE)
             return
         settings = get_settings()

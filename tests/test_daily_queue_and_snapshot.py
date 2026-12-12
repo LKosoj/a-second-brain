@@ -262,3 +262,50 @@ def test_incomplete_classification_of_identical_entries_defers_until_retry(tmp_p
         "task",
     ]
     assert len(processor._claim_capture_entries(day, complete, snapshot=snapshot)) == 1
+
+
+def test_invalid_categories_do_not_mark_entries(tmp_path, monkeypatch):
+    processor = CliProcessor(tmp_path / "vault")
+    _write_vault_manifest(processor.vault_path)
+    day = date(2026, 12, 12)
+    daily = processor._ensure_daily_file(day)
+    snapshot = (
+        "## 10:00 [text]\nА\n\n## 11:00 [text]\nБ\n\n"
+        "## 12:00 [text]\nПозвонить\n"
+    )
+    daily.write_text(snapshot)
+    capture = {"entries": [
+        {"time": "10:00", "type": "text", "classification": "bad"},
+        {"time": "11:00", "type": "text", "classification": ""},
+        {"time": "12:00", "type": "text", "classification": "task",
+         "task_content": "Позвонить"},
+    ]}
+    monkeypatch.setattr(processor, "_build_execute_prompt", lambda day: "execute")
+    monkeypatch.setattr(processor, "_run_json_phase", lambda *a, **k: {})
+    monkeypatch.setattr(processor, "_reconcile_capture_todoist_tasks", lambda *a: None)
+    monkeypatch.setattr(processor, "_write_session_json", lambda *a: None)
+    monkeypatch.setattr(processor, "_normalize_saved_thoughts", lambda *a, **k: None)
+    result = processor._daily_workflow._execute(day, capture, snapshot)
+    assert result["entry_counts"] == {
+        "reviewed": 3, "processed": 1, "skipped": 0, "deferred": 2,
+    }
+    blocks = daily.read_text().split("## ")
+    assert "already_processed" not in blocks[1]
+    assert "already_processed" not in blocks[2]
+    assert "already_processed" in blocks[3]
+
+
+def test_oversized_daily_stops_before_classification(tmp_path, monkeypatch):
+    vault = tmp_path / "vault"
+    _write_vault_manifest(vault, overrides={"context_budget_bytes": 1000})
+    processor = CliProcessor(vault)
+    day = date(2026, 12, 12)
+    daily = processor._ensure_daily_file(day)
+    daily.write_text("## 10:00 [text]\n" + "Ж" * 2000)
+    original = daily.read_bytes()
+    calls = []
+    monkeypatch.setattr(processor, "_run_json_phase", lambda *a, **k: calls.append(1))
+    result = processor.process_daily(day)
+    assert "не помещается" in result["error"]
+    assert calls == []
+    assert daily.read_bytes() == original

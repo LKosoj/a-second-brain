@@ -39,6 +39,8 @@ async def test_plain_text_action_runs_without_capture(tmp_path, monkeypatch, pre
     message = SimpleNamespace(
         text=prefix + "Скорректировать презентацию, содержание и оформление.",
         from_user=SimpleNamespace(id=42),
+        chat=SimpleNamespace(id=42),
+        message_id=1,
     )
     monkeypatch.setattr(text, "is_reply_to_bot", lambda message: False)
     monkeypatch.setattr(

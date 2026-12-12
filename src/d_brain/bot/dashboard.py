@@ -504,24 +504,29 @@ def _today_reminder_lines(vault_path: Path | str) -> list[str]:
     return lines
 
 
+def _daily_counts(vault_path: Path | str, today: str) -> tuple[int, int]:
+    daily_path = Path(vault_path) / "daily" / f"{today}.md"
+    try:
+        entries = parse_daily_entry_statuses(daily_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        entries = []
+    entries = [entry for entry in entries if entry.entry_type != "d-brain"]
+    processed = sum(
+        ENTRY_STATUS_ALREADY_PROCESSED in entry.statuses for entry in entries
+    )
+    return len(entries), processed
+
+
 def build_home_text(
     vault_path: Path | str, user_id: int, chat_id: int | None = None,
     *, attention: dict[str, int | None] | None = None,
 ) -> str:
     """Build the dashboard home summary."""
     today = owner_today().isoformat()
-    daily_path = Path(vault_path) / "daily" / f"{today}.md"
     try:
-        try:
-            entries = parse_daily_entry_statuses(daily_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            entries = []
-        entries = [entry for entry in entries if entry.entry_type != "d-brain"]
-        processed = sum(
-            ENTRY_STATUS_ALREADY_PROCESSED in entry.statuses for entry in entries
-        )
-        today_line = f"Сегодня записей: **{len(entries)}**, обработано: **{processed}**"
-    except OSError:
+        total, processed = _daily_counts(vault_path, today)
+        today_line = f"Сегодня записей: **{total}**, обработано: **{processed}**"
+    except (OSError, UnicodeDecodeError):
         today_line = "Записи за сегодня недоступны."
     goal = read_weekly_one_big_thing(vault_path)
     if goal and len(goal) > 300:
@@ -555,33 +560,53 @@ def build_stats_text(
     *,
     backup_dir: Path | None = None,
     backup_enabled: bool = False,
+    attention: dict[str, int | None] | None = None,
 ) -> str:
     """Build a detailed stats view for command and dashboard screens."""
     try:
         stats = _collect_usage_stats(vault_path, user_id)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         logger.warning("Usage statistics unavailable", exc_info=True)
         stats = None
     today = owner_today().isoformat()
+
+    try:
+        total, processed = _daily_counts(vault_path, today)
+        daily_lines = [
+            f"Сохранено записей: **{total}**",
+            f"Обработано: **{processed}**",
+            f"Ожидают обработки: **{total - processed}**",
+        ]
+    except (OSError, UnicodeDecodeError):
+        daily_lines = ["Сохранённые записи за сегодня недоступны."]
 
     lines = ["**Статистика**", ""]
     if stats is None:
         lines.append("Статистика записей недоступна.")
     else:
         lines.extend(
-            [f"**Сегодня:** {today}", f"Всего записей: **{stats['today_total']}**"]
+            [f"**Сегодня:** {today}", f"Получено сообщений: **{stats['today_total']}**"]
         )
         lines.extend(_format_counts(stats["today_counts"]))
-        lines.extend(["", "**За 7 дней**", f"Всего записей: **{stats['week_total']}**"])
+        lines.extend(daily_lines)
+        lines.extend(["", "**За 7 дней**",
+                      f"Получено сообщений: **{stats['week_total']}**"])
         lines.extend(_format_counts(stats["week_counts"]))
-    attention = _attention_counts(Path(vault_path), today)
+    if stats is None:
+        lines.extend(daily_lines)
+    has_attention_buttons = attention is not None
+    if attention is None:
+        attention = _attention_counts(Path(vault_path), today)
     attention_lines = _attention_lines(attention)
     if attention_lines:
         lines.extend(["", "**Требуют внимания:**", *attention_lines])
         if attention["todoist"]:
             lines.append("При следующей обработке бот повторит отправку в Todoist.")
         if attention["voice"] or attention["daily"]:
-            lines.append("Проверь записи и голосовые через /files → «Дневные».")
+            if has_attention_buttons:
+                lines.append("Проверь записи и голосовые через кнопки ниже.")
+            else:
+                lines.append("Проверь записи и голосовые через /files → «Дневные».")
     lines.append(
         f"Последняя резервная копия: {_backup_status(backup_dir, backup_enabled)}"
     )
@@ -608,32 +633,40 @@ def _attention_counts(vault_path: Path, today: str) -> dict[str, int | None]:
     except (OSError, UnicodeDecodeError, ValueError):
         counts["todoist"] = None
     try:
-        daily_dir = vault_path / "daily"
-        try:
-            with os.scandir(daily_dir) as entries:
-                paths = [
-                    Path(entry.path) for entry in entries if entry.name.endswith(".md")
-                ]
-        except FileNotFoundError:
-            paths = []
-        for path in paths:
-            try:
-                day = date.fromisoformat(path.stem).isoformat()
-            except ValueError:
-                continue
-            for entry in parse_daily_entry_statuses(path.read_text(encoding="utf-8")):
-                if entry.entry_type == "d-brain":
-                    continue
-                if "voice_unrecognized" in entry.statuses:
-                    counts["voice"] = (counts["voice"] or 0) + 1
-                elif (
-                    day < today
-                    and ENTRY_STATUS_ALREADY_PROCESSED not in entry.statuses
-                ):
-                    counts["daily"] = (counts["daily"] or 0) + 1
+        dates = attention_dates(vault_path, today)
+        counts["voice"] = sum(count for _, count in dates["voice"])
+        counts["daily"] = sum(count for _, count in dates["daily"])
     except (OSError, UnicodeDecodeError):
         counts["voice"] = counts["daily"] = None
     return counts
+
+
+def attention_dates(vault_path: Path, today: str) -> dict[str, list[tuple[str, int]]]:
+    result: dict[str, list[tuple[str, int]]] = {"voice": [], "daily": []}
+    try:
+        with os.scandir(vault_path / "daily") as entries:
+            paths = [
+                Path(entry.path) for entry in entries if entry.name.endswith(".md")
+            ]
+    except FileNotFoundError:
+        paths = []
+    for path in sorted(paths, reverse=True):
+        try:
+            day = date.fromisoformat(path.stem).isoformat()
+        except ValueError:
+            continue
+        counts = {"voice": 0, "daily": 0}
+        for entry in parse_daily_entry_statuses(path.read_text(encoding="utf-8")):
+            if entry.entry_type == "d-brain":
+                continue
+            if "voice_unrecognized" in entry.statuses:
+                counts["voice"] += 1
+            elif day < today and ENTRY_STATUS_ALREADY_PROCESSED not in entry.statuses:
+                counts["daily"] += 1
+        for key in result:
+            if counts[key]:
+                result[key].append((day, counts[key]))
+    return result
 
 
 def _attention_lines(counts: dict[str, int | None]) -> list[str]:
@@ -657,7 +690,7 @@ def _backup_status(backup_dir: Path | None, enabled: bool) -> str:
     try:
         with os.scandir(backup_dir) as entries:
             snapshots = [
-                entry.stat().st_mtime
+                (entry.stat().st_mtime, Path(entry.path))
                 for entry in entries
                 if entry.name.startswith("vault-")
                 and entry.name.endswith(".tar.gz.gpg")
@@ -665,8 +698,33 @@ def _backup_status(backup_dir: Path | None, enabled: bool) -> str:
             ]
         if not snapshots:
             return "нет копий"
-        latest = max(snapshots)
-        return to_owner(datetime.fromtimestamp(latest, UTC)).strftime("%d.%m.%Y %H:%M")
+        latest, snapshot = max(snapshots)
+        result = to_owner(datetime.fromtimestamp(latest, UTC)).strftime(
+            "%d.%m.%Y %H:%M"
+        )
+        try:
+            manifest = json.loads(
+                Path(f"{snapshot}.manifest.json").read_text(encoding="utf-8")
+            )
+            files, skipped, unreadable = (
+                manifest["files"], manifest["skipped"], manifest["unreadable"]
+            )
+            if not all(
+                isinstance(value, int) for value in (files, skipped, unreadable)
+            ):
+                raise ValueError
+            result += (
+                f", файлов: {files}, пропущено: {skipped}, "
+                f"не прочитано: {unreadable}"
+            )
+            verified = manifest.get("verified") is True and files > 0
+        except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError):
+            result += ", сведения о файлах недоступны"
+            verified = False
+        return result + (
+            ", содержимое проверено" if verified
+            else ", проверка содержимого не подтверждена"
+        )
     except FileNotFoundError:
         return "нет копий"
     except OSError:
@@ -772,14 +830,41 @@ async def render_section(
         save_dashboard_session(vault_path, session)
 
 
-def build_stats_keyboard() -> InlineKeyboardMarkup:
+def build_stats_keyboard(
+    attention: dict[str, int | None] | None = None,
+) -> InlineKeyboardMarkup:
     """Build the stats screen keyboard."""
     return _keyboard(
         [
+            *[
+                [(label, f"menu:attention:{key}:0")]
+                for key, label in (
+                    ("voice", "Нераспознанные голосовые"),
+                    ("daily", "Необработанные записи"),
+                    ("todoist", "Очередь Todoist"),
+                )
+                if attention and attention.get(key)
+            ],
             [("🔄 Обновить", "menu:stats")],
             navigation_row("menu:more"),
         ]
     )
+
+
+
+def build_attention_keyboard(
+    rows: list[tuple[str, str]], kind: str, page: int, total: int,
+) -> InlineKeyboardMarkup:
+    keyboard = [[row] for row in rows]
+    nav = []
+    if page:
+        nav.append(("←", f"menu:attention:{kind}:{page - 1}"))
+    if (page + 1) * 10 < total:
+        nav.append(("→", f"menu:attention:{kind}:{page + 1}"))
+    if nav:
+        keyboard.append(nav)
+    keyboard.append([("Назад", "menu:stats")])
+    return _keyboard(keyboard)
 
 
 def _disabled_job_steps(vault_path: Path | str) -> dict[str, dict[str, Any]]:
@@ -1270,15 +1355,18 @@ async def render_home(
     home_text = await asyncio.to_thread(
         build_home_text, vault_path, user_id or chat_id, chat_id, attention=attention
     )
-    await render_dashboard(
-        bot,
-        chat_id=chat_id,
-        session=session,
-        text=home_text,
-        keyboard=build_home_keyboard(attention=bool(_attention_lines(attention))),
-        preferred_message_id=preferred_message_id,
-        notice=notice,
-    )
+    async with session.meeting_input_lock:
+        if session.current_screen != "home":
+            return
+        await render_dashboard(
+            bot,
+            chat_id=chat_id,
+            session=session,
+            text=home_text,
+            keyboard=build_home_keyboard(attention=bool(_attention_lines(attention))),
+            preferred_message_id=preferred_message_id,
+            notice=notice,
+        )
     save_dashboard_session(vault_path, session)
 
 
@@ -1297,6 +1385,9 @@ async def render_stats(
     settings = get_settings()
     session = get_dashboard_session(chat_id, vault_path=vault_path)
     session.current_screen = "stats"
+    attention = await asyncio.to_thread(
+        _attention_counts, Path(vault_path), owner_today().isoformat()
+    )
     await render_dashboard(
         bot,
         chat_id=chat_id,
@@ -1307,8 +1398,9 @@ async def render_stats(
             user_id or chat_id,
             backup_dir=settings.vault_backup_dir,
             backup_enabled=bool(settings.vault_backup_gpg_recipient),
+            attention=attention,
         ),
-        keyboard=build_stats_keyboard(),
+        keyboard=build_stats_keyboard(attention),
         preferred_message_id=preferred_message_id,
         notice=notice,
     )

@@ -775,3 +775,49 @@ def test_verify_rejects_wrong_recipient_even_when_secret_key_decrypts(
         VaultBackupVerifyError, match="not encrypted to the configured recipient"
     ):
         service.verify_latest_snapshot()
+
+
+def test_empty_vault_preserves_previous_snapshot(tmp_path: Path) -> None:
+    import shutil
+
+    service = _service(tmp_path, retention=1)
+    old = service.create_snapshot(now=NOW)
+    before = {p.name: p.read_bytes() for p in service.backup_dir.iterdir()}
+    shutil.rmtree(service.vault_path)
+    service.vault_path.mkdir()
+    with pytest.raises(RuntimeError, match="contains no files"):
+        service.create_snapshot(now=NOW)
+    assert Path(old.snapshot_path).exists()
+    assert {p.name: p.read_bytes() for p in service.backup_dir.iterdir()} == before
+
+
+def test_verify_manifest_records_success_and_resets_without_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _service(tmp_path)
+    result = service.create_snapshot(now=NOW)
+    manifest = Path(f"{result.snapshot_path}.manifest.json")
+    monkeypatch.setenv("FAKE_GPG_SECRET", "1")
+    assert service.verify_latest_snapshot().decrypted
+    assert json.loads(manifest.read_text())["verified"] is True
+    monkeypatch.delenv("FAKE_GPG_SECRET")
+    assert not service.verify_latest_snapshot().decrypted
+    assert json.loads(manifest.read_text())["verified"] is False
+    monkeypatch.setenv("FAKE_GPG_SECRET", "1")
+    service.verify_latest_snapshot()
+    Path(result.checksum_path).write_text("wrong")
+    with pytest.raises(VaultBackupVerifyError):
+        service.verify_latest_snapshot()
+    assert json.loads(manifest.read_text())["verified"] is False
+
+
+def test_verify_rejects_empty_decrypted_archive(tmp_path: Path, monkeypatch) -> None:
+    service = _service(tmp_path)
+    service.backup_dir.mkdir()
+    snapshot = service.backup_dir / "vault-20260404T123045Z.tar.gz.gpg"
+    with tarfile.open(snapshot, "w:gz"):
+        pass
+    Path(f"{snapshot}.sha256").write_text(service._sha256(snapshot))
+    monkeypatch.setenv("FAKE_GPG_SECRET", "1")
+    with pytest.raises(VaultBackupVerifyError, match="contains no files"):
+        service.verify_latest_snapshot()

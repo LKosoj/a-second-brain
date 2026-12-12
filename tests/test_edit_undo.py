@@ -31,6 +31,7 @@ DAY = date(2026, 10, 20)
 TODAY = datetime(2026, 10, 21, 12, 30).astimezone()
 OWNER = 7
 PROCESSED = f"<!-- d-brain:entry-status: {ENTRY_STATUS_ALREADY_PROCESSED} -->"
+_enqueue_refresh = CompiledBriefingService.enqueue_refresh
 
 
 @pytest.fixture(autouse=True)
@@ -856,9 +857,11 @@ async def test_handle_edited_caption_added_to_captionless_photo(
 
 
 async def test_handle_edited_after_undo_does_not_resurrect_entry(
-    storage: VaultStorage, vault: Path, replies: AsyncMock
+    storage: VaultStorage, vault: Path, replies: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = datetime.now().astimezone()
+    monkeypatch.setattr(edit_handler, "_today", lambda: now)
     today = now.date()
     storage.append_to_daily(
         "ошибочная",
@@ -878,9 +881,11 @@ async def test_handle_edited_after_undo_does_not_resurrect_entry(
     assert "/undo" in _sent(replies)
 
 async def test_album_undo_blocks_edits_of_every_photo(
-    storage: VaultStorage, vault: Path, replies: AsyncMock
+    storage: VaultStorage, vault: Path, replies: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     now = datetime.now().astimezone()
+    monkeypatch.setattr(edit_handler, "_today", lambda: now)
     day = now.date()
     storage.append_to_daily(
         '### Фото 1\n> Идентификатор источника: `telegram:1:91`\n\n![[a.jpg]]\n\n'
@@ -1054,3 +1059,214 @@ async def test_edit_shared_album_caption_preserves_other_photo(
     assert "telegram:1:11:edit" in correction
     assert "Подпись изменена: Новая" in correction
     assert "Общая подпись" in _sent(replies)
+
+
+async def test_undo_buttons_expire_at_midnight(
+    storage: VaultStorage, vault: Path, monkeypatch
+) -> None:
+    from datetime import timedelta
+
+    _fill_today(storage)
+    day = TODAY.date()
+    digest = _digest_of(storage, "11:00")
+    before = storage.get_daily_file(day).read_bytes()
+    monkeypatch.setattr(edit_handler, "_today", lambda: TODAY + timedelta(days=1))
+    for action in ("o", "y"):
+        callback = _callback(f"undo:{action}:{day:%Y%m%d}:{digest}")
+        await edit_handler.cb_undo(callback)
+        callback.answer.assert_awaited_with("Кнопка устарела")
+    assert storage.get_daily_file(day).read_bytes() == before
+    assert not any(
+        entry["type"] == "undo" for entry in SessionStore(vault).get_today(OWNER)
+    )
+
+
+async def test_edit_waits_for_pending_capture_and_applies_latest(
+    storage: VaultStorage, vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from d_brain.bot.handlers import text as text_handler
+
+    day = datetime.now().astimezone()
+    first = _edited(123, text="первая правка", sent=day)
+    last = _edited(123, text="последняя правка", sent=day)
+    first.chat = last.chat = SimpleNamespace(id=1)
+    pending = text_handler._PendingCapture(done=asyncio.Event())
+    text_handler.pending_captures[(1, 123)] = pending
+    a = asyncio.create_task(edit_handler.handle_edited(first))
+    await asyncio.sleep(0)
+    b = asyncio.create_task(edit_handler.handle_edited(last))
+    await asyncio.sleep(0)
+    _save(storage, "исходная", 10, 123, day=day.date())
+    _log(vault, "text", 123, day=day.date(), text="исходная")
+    pending.done.set()
+    await asyncio.gather(a, b)
+    text_handler.pending_captures.pop((1, 123))
+    content = storage.read_daily(day.date())
+    assert "последняя правка" in content
+    assert "первая правка" not in content
+
+
+def test_undo_replaces_queued_excerpt_with_current_daily(
+    storage: VaultStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(CompiledBriefingService, "enqueue_refresh", _enqueue_refresh)
+    _save(storage, "нужная", 9, 1, day=TODAY.date())
+    _save(storage, "отменённая", 10, 2, day=TODAY.date())
+    digest = _digest_of(storage, "10:00")
+    assert storage.delete_daily_entry(TODAY.date(), digest) == "deleted"
+    service = CompiledBriefingService(storage.vault_path)
+    event = service.load_queue()[0]
+    source = service._source_excerpt(event["source_path"], event["source_excerpt"])
+    assert "нужная" in source
+    assert "отменённая" not in source
+
+
+@pytest.mark.parametrize(
+    ("removed_hour", "remaining"), [(10, "запись Б"), (11, "запись А")]
+)
+def test_undo_keeps_last_remaining_excerpt_after_long_daily(
+    storage: VaultStorage, monkeypatch: pytest.MonkeyPatch,
+    removed_hour: int, remaining: str,
+) -> None:
+    monkeypatch.setattr(CompiledBriefingService, "enqueue_refresh", _enqueue_refresh)
+    _save(storage, "длинная запись " * 1000, 9, 1, day=TODAY.date())
+    _save(storage, "запись А", 10, 2, day=TODAY.date())
+    _save(storage, "запись Б", 11, 3, day=TODAY.date())
+    summary = storage.last_undoable_entry(
+        TODAY.date(), source_ref=f"telegram:1:{removed_hour - 8}"
+    )
+    assert summary is not None
+    assert storage.delete_daily_entry(TODAY.date(), summary.digest) == "deleted"
+    service = CompiledBriefingService(storage.vault_path)
+    event = service.load_queue()[0]
+    source = service._source_excerpt(event["source_path"], event["source_excerpt"])
+    assert remaining in source
+    assert ("запись А" if removed_hour == 10 else "запись Б") not in source
+
+
+def test_undo_after_queue_claim_skips_old_excerpt(
+    storage: VaultStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    monkeypatch.setattr(CompiledBriefingService, "enqueue_refresh", _enqueue_refresh)
+    other_day = TODAY.date() - timedelta(days=1)
+    _save(storage, "другая запись", 9, 1, day=other_day)
+    _save(storage, "отменённая", 10, 2, day=TODAY.date())
+    digest = _digest_of(storage, "10:00")
+    service = CompiledBriefingService(storage.vault_path)
+    claim = service._claim_ready_queue_events
+
+    def claim_then_undo(**kwargs: Any) -> list[dict[str, Any]]:
+        selected = claim(**kwargs)
+        assert len(selected) == 2
+        assert storage.delete_daily_entry(TODAY.date(), digest) == "deleted"
+        return selected
+
+    processed: list[str] = []
+
+    def refresh(**kwargs: Any) -> dict[str, Any]:
+        processed.append(kwargs["source_path"])
+        return {"updated": [], "errors": []}
+
+    monkeypatch.setattr(service, "_claim_ready_queue_events", claim_then_undo)
+    monkeypatch.setattr(service, "refresh_after_write", refresh)
+    result = service._drain_queue_once(force=True, max_events=2)
+    assert result["drained"] == 1
+    assert processed == [f"daily/{other_day.isoformat()}.md"]
+    queued = service.load_queue()
+    assert len(queued) == 1
+    assert queued[0]["source_path"] == f"daily/{TODAY.date().isoformat()}.md"
+    assert queued[0]["state"] == "pending"
+    assert "отменённая" not in service._source_excerpt(
+        queued[0]["source_path"], queued[0]["source_excerpt"]
+    )
+
+
+def test_undo_after_claim_check_reads_current_daily(
+    storage: VaultStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(CompiledBriefingService, "enqueue_refresh", _enqueue_refresh)
+    _save(storage, "нужная", 9, 1, day=TODAY.date())
+    _save(storage, "отменённая", 10, 2, day=TODAY.date())
+    digest = _digest_of(storage, "10:00")
+    service = CompiledBriefingService(storage.vault_path)
+    excerpts: list[str] = []
+
+    def available_after_undo() -> bool:
+        assert storage.delete_daily_entry(TODAY.date(), digest) == "deleted"
+        return True
+
+    def resolve(**kwargs: Any) -> list[Any]:
+        excerpts.append(kwargs["source_excerpt"])
+        return []
+
+    monkeypatch.setattr(service, "is_available", available_after_undo)
+    monkeypatch.setattr(service, "_resolve_targets", resolve)
+    service._drain_queue_once(force=True, max_events=1)
+    assert len(excerpts) == 1
+    assert "нужная" in excerpts[0]
+    assert "отменённая" not in excerpts[0]
+
+
+def test_daily_excerpt_keeps_existing_entry_after_another_is_added(
+    storage: VaultStorage,
+) -> None:
+    _save(storage, "первая запись", 9, 1, day=TODAY.date())
+    source_path = f"daily/{TODAY.date().isoformat()}.md"
+    original = storage.read_daily(TODAY.date()).split("## 09:00", 1)[1]
+    original = "## 09:00" + original
+    _save(storage, "вторая запись", 10, 2, day=TODAY.date())
+    service = CompiledBriefingService(storage.vault_path)
+    assert service._source_excerpt(source_path, original) == original.strip()
+
+
+@pytest.mark.parametrize("whole_day", [False, True])
+@pytest.mark.parametrize("stage", ["catalog", "signal"])
+def test_undo_while_building_impact_catalog_skips_model(
+    storage: VaultStorage, monkeypatch: pytest.MonkeyPatch, whole_day: bool, stage: str
+) -> None:
+    monkeypatch.setattr(CompiledBriefingService, "enqueue_refresh", _enqueue_refresh)
+    _save(storage, "нужная", 9, 1, day=TODAY.date())
+    _save(storage, "отменённая", 10, 2, day=TODAY.date())
+    digest = _digest_of(storage, "10:00")
+    service = CompiledBriefingService(storage.vault_path)
+    if whole_day:
+        service.enqueue_refresh(
+            source_path=f"daily/{TODAY.date().isoformat()}.md",
+            source_excerpt=storage.read_daily(TODAY.date()),
+        )
+    prompts: list[str] = []
+    finished: list[Any] = []
+
+    def catalog(**kwargs: Any) -> list[Any]:
+        if stage == "catalog":
+            assert storage.delete_daily_entry(TODAY.date(), digest) == "deleted"
+        return []
+
+    def signal(path: str) -> None:
+        if stage == "signal":
+            assert storage.delete_daily_entry(TODAY.date(), digest) == "deleted"
+        return None
+
+    def run_prompt(**kwargs: Any) -> dict[str, Any]:
+        prompts.append(kwargs["prompt"])
+        return {"updates": []}
+
+    monkeypatch.setattr(service, "is_available", lambda: True)
+    monkeypatch.setattr(service.qmd, "_memory_signal_for_rel_path", signal)
+    monkeypatch.setattr(service, "_impact_catalog", catalog)
+    monkeypatch.setattr(service, "_run_json_dict_prompt", run_prompt)
+    monkeypatch.setattr(
+        service, "_on_source_finished", lambda *a, **kw: finished.append(a)
+    )
+    result = service._drain_queue_once(force=True, max_events=1)
+    assert prompts == []
+    assert finished == []
+    assert result["errors"] == []
+    queued = service.load_queue()
+    assert len(queued) == 1
+    assert queued[0]["state"] == "pending"
+    assert "отменённая" not in queued[0]["source_excerpt"]

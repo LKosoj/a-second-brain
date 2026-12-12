@@ -83,8 +83,11 @@ def test_reflect_failure_keeps_executed_results(tmp_path, monkeypatch):
     assert "reflect failed" in digest
 
 
-def test_cycle_assigns_retried_tasks_to_daily(tmp_path: Path, monkeypatch):
+def test_cycle_assigns_retried_tasks_to_daily(
+    tmp_path: Path, monkeypatch, write_vault_manifest
+):
     processor = CliProcessor(tmp_path / "vault")
+    write_vault_manifest(processor.vault_path)
     pending = [
         {"content": "A", "due_hint": "today"},
         {"content": "A", "due_hint": "tomorrow"},
@@ -128,8 +131,11 @@ def test_cycle_assigns_retried_tasks_to_daily(tmp_path: Path, monkeypatch):
 
 
 @pytest.mark.parametrize("succeeded", [True, False])
-def test_yesterday_retry_is_reported_for_yesterday(tmp_path, monkeypatch, succeeded):
+def test_yesterday_retry_is_reported_for_yesterday(
+    tmp_path, monkeypatch, succeeded, write_vault_manifest
+):
     processor = CliProcessor(tmp_path / "vault")
+    write_vault_manifest(processor.vault_path)
     day = date(2026, 12, 12)
     task = {"content": "Проверить макет"}
     previous = {

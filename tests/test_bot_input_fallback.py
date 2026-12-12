@@ -915,6 +915,7 @@ async def test_text_confirmation_targets_original_day_and_entry(
     second_button = confirmations[1][1]["reply_markup"].inline_keyboard[0][0]
     assert buttons[0].callback_data != second_button.callback_data
     monkeypatch.setattr(edit_handler, "get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr(edit_handler, "_today", lambda: datetime(2026, 10, 25))
     callback = SimpleNamespace(
         data=buttons[0].callback_data,
         from_user=SimpleNamespace(id=42),
