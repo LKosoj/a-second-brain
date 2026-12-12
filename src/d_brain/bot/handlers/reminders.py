@@ -42,14 +42,12 @@ from d_brain.config import get_settings
 from d_brain.services.reminders import (
     ReminderRecord,
     add_reminder,
-    cancel_reminder,
     change_reminder,
     is_pending_at,
     is_reminder_request,
     list_pending,
     mark_sent,
     parse_reminder,
-    postpone_reminder,
     postponed_due_at,
 )
 
@@ -57,15 +55,16 @@ router = Router(name="reminders")
 logger = logging.getLogger(__name__)
 
 
-# Telegram caps one keyboard at 100 buttons and the list at one message; two
-# buttons per reminder keeps both comfortably inside.
-_MAX_LISTED = 20
+# Telegram caps one keyboard at 100 buttons and the list at one message.
+_MAX_LISTED = 5
 _STALE = "Список устарел, откройте /reminders заново"
 
 
 def format_reminder_confirmation(record: ReminderRecord) -> str:
     due = to_owner(record.due_at)
-    return f"⏰ Напомню {due:%d.%m.%Y} в {due:%H:%M}: {record.text}"
+    days = (due.date() - _now().date()).days
+    relative = "сегодня, " if days == 0 else "завтра, " if days == 1 else ""
+    return f"⏰ Напомню {relative}{due:%d.%m.%Y} в {due:%H:%M}: {record.text}"
 
 
 async def create_reminder_from_text(
@@ -200,6 +199,21 @@ async def apply_reminder_time(message: Message, text: str, state: FSMContext) ->
     if updated is None:
         await answer_text(message, _STALE, parse_mode=None)
         return
+    if "reminder_list_page" in data:
+        pending = await _pending_for_chat(message.chat.id)
+        list_text, keyboard = _render_list(pending, data["reminder_list_page"])
+        try:
+            await cast(Bot, message.bot).edit_message_text(
+                chat_id=message.chat.id,
+                message_id=data["reminder_list_message_id"],
+                text=list_text,
+                parse_mode=None,
+                reply_markup=keyboard,
+            )
+        except Exception:
+            logger.exception("Failed to redraw reminders list")
+        await answer_text(message, "Время напоминания изменено", parse_mode=None)
+        return
     await answer_text(
         message,
         format_reminder_confirmation(updated),
@@ -236,18 +250,26 @@ def create_wait_router() -> Router:
 
 def _render_list(
     pending: list[ReminderRecord],
+    page: int = 0,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     if not pending:
-        return "Нет активных напоминаний", None
-
+        return "Нет активных напоминаний", InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="Домой", callback_data="menu:home")]
+            ]
+        )
     ordered = sorted(pending, key=lambda r: r.due_at)
-    shown = ordered[:_MAX_LISTED]
-    lines = ["Ожидающие напоминания:"]
+    pages = (len(ordered) + _MAX_LISTED - 1) // _MAX_LISTED
+    page = max(0, min(page, pages - 1))
+    shown = ordered[page * _MAX_LISTED : (page + 1) * _MAX_LISTED]
+    lines = [f"Ожидающие напоминания: {len(ordered)}. Страница {page + 1}/{pages}"]
     rows: list[list[InlineKeyboardButton]] = []
     now = _now()
-    for index, record in enumerate(shown, 1):
-        lines.append(f"{index}. {record.due_at:%d.%m %H:%M}: {record.text}")
-        # callback_data is capped at 64 bytes: "rem:c:" + uuid (36) + ":" + 8.
+    for index, record in enumerate(shown, page * _MAX_LISTED + 1):
+        preview = record.text.replace("\n", " ").replace("![", "! [")
+        if len(preview) > 300:
+            preview = preview[:299] + "…"
+        lines.append(f"{index}. {to_owner(record.due_at):%d.%m.%Y %H:%M}: {preview}")
         fingerprint = _fingerprint(record)
         target = postponed_due_at(record.due_at, now)
         postpone_fingerprint = _fingerprint(record, target)
@@ -255,19 +277,33 @@ def _render_list(
             [
                 InlineKeyboardButton(
                     text=f"✖ Отменить {index}",
-                    callback_data=f"rem:c:{record.id}:{fingerprint}",
+                    callback_data=f"rem:c:{record.id}:{fingerprint}:{page}",
                 ),
                 InlineKeyboardButton(
                     text=(
                         f"⏩ {'На завтра' if record.due_at <= now else '+1 день'} "
                         f"{target:%d.%m.%Y} ({index})"
                     ),
-                    callback_data=f"rem:p:{record.id}:{postpone_fingerprint}",
+                    callback_data=f"rem:p:{record.id}:{postpone_fingerprint}:{page}",
+                ),
+                InlineKeyboardButton(
+                    text=f"Время {index}",
+                    callback_data=f"rem:n:{record.id}:{fingerprint}:{page}",
                 ),
             ]
         )
-    if len(ordered) > len(shown):
-        lines.append(f"…и ещё {len(ordered) - len(shown)}")
+    navigation = []
+    if page:
+        navigation.append(
+            InlineKeyboardButton(text="← Назад", callback_data=f"rem:page:{page - 1}")
+        )
+    if page + 1 < pages:
+        navigation.append(
+            InlineKeyboardButton(text="Вперёд →", callback_data=f"rem:page:{page + 1}")
+        )
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton(text="Домой", callback_data="menu:home")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -306,10 +342,32 @@ async def handle_reminder_action(
 ) -> None:
     """Cancel or postpone one reminder from the /reminders list."""
     parts = (query.data or "").split(":")
-    if len(parts) != 4 or parts[1] not in ("c", "p", "n", "x"):
+    if (
+        len(parts) == 3
+        and parts[1] == "page"
+        and parts[2].isdigit()
+        and query.message is not None
+    ):
+        pending = await _pending_for_chat(query.message.chat.id)
+        page = int(parts[2])
+        if page >= (len(pending) + _MAX_LISTED - 1) // _MAX_LISTED:
+            await query.answer(_STALE)
+            return
+        text, keyboard = _render_list(pending, page)
+        await query.answer()
+        await edit_text(
+            cast(Message, query.message), text, parse_mode=None, reply_markup=keyboard
+        )
+        return
+    if (
+        len(parts) not in (4, 5)
+        or parts[1] not in ("c", "p", "n", "x")
+        or (len(parts) == 5 and not parts[4].isdigit())
+    ):
         await query.answer("Некорректная кнопка")
         return
-    _, action, reminder_id, fingerprint = parts
+    _, action, reminder_id, fingerprint = parts[:4]
+    page = int(parts[4]) if len(parts) == 5 else 0
     chat = query.message.chat if query.message is not None else None
     if chat is None:
         await query.answer(_STALE)
@@ -336,12 +394,18 @@ async def handle_reminder_action(
                 return
             entered_at = wait_started_at()
             token = secrets.token_hex(8)
+            await state.clear()
             await state.update_data(
                 reminder_id=record.id,
                 reminder_fingerprint=fingerprint,
                 reminder_wait_token=token,
                 reminder_entered_at=entered_at,
             )
+            if len(parts) == 5:
+                await state.update_data(
+                    reminder_list_page=page,
+                    reminder_list_message_id=cast(Message, query.message).message_id,
+                )
             await state.set_state(ReminderTimeState.waiting_for_input)
             wait_keyboard = InlineKeyboardMarkup(
                 inline_keyboard=[
@@ -355,7 +419,8 @@ async def handle_reminder_action(
             await query.answer()
             await answer_text(
                 cast(Message, query.message),
-                "Введите новое время, например «завтра в 9:30».\n"
+                "Введите новое время, например «завтра в 9:30». "
+                "Для отмены отправьте «-».\n"
                 f"Жду до {wait_deadline(entered_at)} по твоему времени.",
                 parse_mode=None,
                 reply_markup=wait_keyboard,
@@ -385,20 +450,20 @@ async def handle_reminder_action(
                     parse_mode=None,
                 )
             return
-        if action == "c":
-            done = await asyncio.to_thread(
-                cancel_reminder, settings.vault_path, reminder_id
-            )
-            result = "Отменено" if done else _STALE
-        else:
-            moved = await asyncio.to_thread(
-                lambda: postpone_reminder(settings.vault_path, reminder_id, now=now)
-            )
-            result = (
-                f"Перенесено на {moved.due_at:%d.%m %H:%M}"
-                if moved is not None
-                else _STALE
-            )
+        target = postponed_due_at(record.due_at, now) if action == "p" else None
+        changed = await asyncio.to_thread(
+            change_reminder,
+            settings.vault_path,
+            record.id,
+            chat.id,
+            record.due_at,
+            target,
+        )
+        result = (
+            (f"Перенесено на {target:%d.%m %H:%M}" if target else "Отменено")
+            if changed
+            else _STALE
+        )
         pending = await _pending_for_chat(chat.id)
     except Exception:
         logger.exception("Failed to apply reminder action %s", action)
@@ -408,7 +473,7 @@ async def handle_reminder_action(
     await query.answer(result)
     # The action is already done; a failed redraw is only worth a log line.
     try:
-        text, keyboard = _render_list(pending)
+        text, keyboard = _render_list(pending, page)
         await edit_text(query.message, text, parse_mode=None, reply_markup=keyboard)  # type: ignore[arg-type]
     except Exception:
         logger.exception("Failed to redraw reminders list")
@@ -437,10 +502,15 @@ async def run_reminder_ticker(
     is deliberately not caught here, so shutdown (``task.cancel()`` in
     ``bot/main.py``) still stops the loop.
     """
+    delivered: set[tuple[str, datetime]] = set()
     while True:
         try:
             now = now_fn()
-            for record in await asyncio.to_thread(list_pending, vault_path):
+            records = await asyncio.to_thread(list_pending, vault_path)
+            delivered.intersection_update(
+                (record.id, record.due_at) for record in records
+            )
+            for record in records:
                 if record.due_at > now:
                     continue
                 # The list was read a moment ago; the owner may have cancelled
@@ -449,19 +519,26 @@ async def run_reminder_ticker(
                     is_pending_at, vault_path, record.id, record.due_at
                 ):
                     continue
+                key = (record.id, record.due_at)
                 try:
-                    await send_text(
-                        bot,
-                        chat_id=record.chat_id,
-                        text=f"⏰ Напоминание: {record.text}",
-                        parse_mode=None,
-                    )
+                    if key not in delivered:
+                        await send_text(
+                            bot,
+                            chat_id=record.chat_id,
+                            text=f"⏰ Напоминание: {record.text}",
+                            parse_mode=None,
+                        )
+                        delivered.add(key)
                 except Exception:
                     logger.exception("Failed to send reminder %s", record.id)
                     continue
-                await asyncio.to_thread(
-                    mark_sent, vault_path, record.id, now=now, due_at=record.due_at
-                )
+                try:
+                    await asyncio.to_thread(
+                        mark_sent, vault_path, record.id, now=now, due_at=record.due_at
+                    )
+                    delivered.discard(key)
+                except Exception:
+                    logger.exception("Failed to mark reminder %s sent", record.id)
         except asyncio.CancelledError:
             raise
         except Exception:

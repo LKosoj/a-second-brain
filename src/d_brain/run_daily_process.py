@@ -273,7 +273,7 @@ def _build_scheduled_digest(
             ("tasks_pending", "Ждут повтора"),
             ("tasks_unconfirmed", "Не подтверждены"),
         ):
-            titles = [str(task.get("content") or "").strip()
+            titles = [" ".join(str(task.get("content") or "").split())
                       for task in _dict_list(previous_execute, key)]
             titles = [title for title in titles if title]
             if titles:
@@ -289,7 +289,7 @@ def _build_scheduled_digest(
     if daily_error:
         if execute_payload:
             lines.append(
-                f"Результаты до ошибки: задач: **{len(tasks_created)}** | "
+                f"Результаты до ошибки: создано задач: **{len(tasks_created)}** | "
                 f"мыслей: **{len(thoughts_saved)}** | CRM: **{len(crm_updated)}**"
             )
     elif daily_empty:
@@ -298,7 +298,7 @@ def _build_scheduled_digest(
         lines.append("Ежедневная обработка завершена.")
         prefix = "" if counts else f"Записей обработано: **{processed_entries}** | "
         lines.append(
-            f"{prefix}задач: **{len(tasks_created)}** | "
+            f"{prefix}создано задач: **{len(tasks_created)}** | "
             f"мыслей: **{len(thoughts_saved)}** | CRM: **{len(crm_updated)}**"
         )
 

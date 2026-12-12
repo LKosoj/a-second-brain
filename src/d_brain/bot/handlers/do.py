@@ -56,6 +56,8 @@ _KNOWN_COMMANDS = (
     "do",
     "menu",
     "files",
+    "find",
+    "undo",
     "process",
     "process_full",
     "why",
@@ -93,13 +95,13 @@ async def start_do_flow(
         await state.update_data(menu_message_id=menu_message_id)
         await render_input(
             cast(Bot, message.bot), chat_id=message.chat.id, message_id=menu_message_id,
-            screen="do_input",
+            screen="do_input", back=f"wait:cancel:{token}",
             text=(
                 "**Что сделать?**\n\n"
                 "Отправь вопрос или поручение голосом или текстом, "
                 "или фото/файл с подписью.\n"
                 f"Жду до {wait_deadline(entered_at)} по твоему времени.\n"
-                "Для отмены нажми «Назад» или отправь `-`."
+                "Для отмены нажми «Отменить» или отправь `-`."
             ),
             vault_path=_optional_vault_path(),
         )
@@ -261,6 +263,7 @@ async def cancel_wait(callback: CallbackQuery, state: FSMContext) -> None:
             "FindCommandState:waiting_for_input",
             "WhyCommandState:waiting_for_input",
             "BriefCommandState:waiting_for_query",
+            "GoalEditState:waiting_for_text",
         }
         or data.get("wait_cancel_token")
         != (callback.data or "").removeprefix("wait:cancel:")

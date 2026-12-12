@@ -18,6 +18,7 @@ from aiogram.types import (
 from d_brain.bot.replies import answer_text, edit_text
 from d_brain.clock import owner_now, to_owner
 from d_brain.config import get_settings
+from d_brain.services.localization import translate
 from d_brain.services.secrets import scrub_secrets
 from d_brain.services.session import SessionStore
 from d_brain.services.source_links import SourceInfo, build_telegram_source_info
@@ -47,7 +48,7 @@ def _is_editable(message: Message) -> bool:
     """Plain text or a photo caption; "/..." edits are not entries."""
     if message.text:
         return not message.text.startswith("/")
-    return bool(message.photo and message.caption)
+    return bool(message.photo)
 
 
 async def _reply(message: Message, text: str) -> None:
@@ -78,7 +79,13 @@ def _apply_correction(
         intro = "Исправление записи (исходная запись не найдена):"
     label = ""
     if is_caption:
-        label = "Подпись добавлена: " if caption_added else "Подпись изменена: "
+        label = (
+            "Подпись удалена"
+            if not content
+            else "Подпись добавлена: "
+            if caption_added
+            else "Подпись изменена: "
+        )
     body = f"{intro}\n\n{label}{content}"
     correction_ref = f"{source_ref}:edit"
     now = _today()
@@ -129,7 +136,29 @@ async def handle_edited(message: Message) -> None:
         if record is None:
             storage = VaultStorage(settings.vault_path, settings.content_language)
             daily = await asyncio.to_thread(storage.read_daily, day)
-            if f"`{source_ref}`" in daily:
+            block = storage._find_telegram_entry(
+                daily, source_ref, first_ref_only=False
+            )
+            has_caption = False
+            if block is not None and message.photo and not message.caption:
+                lines = daily[block.start : block.end].splitlines()
+                attachments = [
+                    i for i, line in enumerate(lines) if line.startswith("![[")
+                ]
+                if len(attachments) == 1:
+                    remaining = [
+                        line.strip()
+                        for line in lines[attachments[0] + 1 :]
+                        if line.strip() and not line.startswith("> ")
+                    ]
+                    labels = {
+                        f"{translate(settings.content_language, name)}:"
+                        for name in ("ai_description", "ocr")
+                    }
+                    has_caption = bool(remaining and remaining[0] not in labels)
+            if block is not None and (
+                not message.photo or message.caption or has_caption
+            ):
                 # Saved to daily, but the session note never showed up: keep
                 # the owner's fix as a separate correction, the entry itself
                 # may be mid-write or unreadable for us.
@@ -173,6 +202,8 @@ async def handle_edited(message: Message) -> None:
         is_caption = bool(message.photo)
         raw = (message.caption if is_caption else message.text) or ""
         content, _ = scrub_secrets(raw)
+        if is_caption and not content and not (record.get("caption") or ""):
+            return
         storage = VaultStorage(settings.vault_path, settings.content_language)
         status = await asyncio.to_thread(
             storage.edit_daily_entry,

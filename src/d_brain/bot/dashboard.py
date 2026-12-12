@@ -631,7 +631,7 @@ def build_home_keyboard() -> InlineKeyboardMarkup:
 
 
 def navigation_row(back: str = "menu:home") -> list[tuple[str, str]]:
-    rows = [("Назад", back)]
+    rows = [("Отменить" if back.startswith("wait:cancel:") else "Назад", back)]
     if back != "menu:home":
         rows.append(("Главное меню", "menu:home"))
     rows.append(("Закрыть", "menu:close"))

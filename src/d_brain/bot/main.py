@@ -10,6 +10,7 @@ from typing import Any
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.filters import Command
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, TelegramObject
 
@@ -64,6 +65,12 @@ def create_dispatcher() -> Dispatcher:
 
     # Use memory storage for FSM (required for /do command state)
     dp = Dispatcher(storage=MemoryStorage())
+    command_filter = Command(*do._KNOWN_COMMANDS)
+    wait_commands = {
+        DoCommandState.waiting_for_input.state: "do",
+        FindCommandState.waiting_for_input.state: "find",
+        WhyCommandState.waiting_for_input.state: "why",
+    }
 
     wait_modes = {
         DoCommandState.waiting_for_input.state: (
@@ -104,8 +111,15 @@ def create_dispatcher() -> Dispatcher:
         before = await state.get_state()
         prior = await state.get_data() if before else {}
         forwarded = isinstance(event, Message) and event.forward_origin is not None
+        changing_command = False
+        if before and isinstance(event, Message) and not forwarded:
+            command = await command_filter(event, data["bot"])
+            if isinstance(command, dict):
+                changing_command = (
+                    command["command"].command != wait_commands.get(before)
+                )
         if before and (
-            forwarded
+            forwarded or changing_command
             or (
                 before == DoCommandState.waiting_for_input.state
                 and do_wait_expired(prior.get("do_entered_at"))
@@ -166,7 +180,8 @@ def create_dispatcher() -> Dispatcher:
                 chat_id=chat_id,
                 message_id=menu_id,
                 screen="do_input",
-                text=f"{prompt} Для отмены отправь `-`.\n"
+                back=f"wait:cancel:{(await state.get_data()).get('wait_cancel_token')}",
+                text=f"{prompt} Для отмены нажми «Отменить» или отправь `-`.\n"
                 f"Жду до {wait_deadline(entered_at)} по твоему времени.",
                 vault_path=vault_path,
             )

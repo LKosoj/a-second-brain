@@ -178,3 +178,192 @@ async def test_confirmation_buttons_target_one_current_reminder(tmp_path, monkey
     await handler.handle_reminder_action(query, state)
     assert answers[-1] == handler._STALE
     assert list_pending(tmp_path)[0].id == second.id
+
+
+def test_explicit_year_and_unprefixed_clock():
+    now = datetime(2026, 12, 31, 12, tzinfo=UTC)
+    for expression, expected in [
+        ("завтра 18:30", datetime(2027, 1, 1, 18, 30, tzinfo=UTC)),
+        ("5 марта 2028 года в 15:00", datetime(2028, 3, 5, 15, tzinfo=UTC)),
+        ("в пятницу 18:30", datetime(2027, 1, 1, 18, 30, tzinfo=UTC)),
+    ]:
+        parsed = parse_reminder(f"напомни {expression} дело", now)
+        assert parsed == Reminder(expected, "дело")
+    for expression in [
+        "5 марта 2028 года в 18:7",
+        "29 февраля 2027 года",
+        "5 марта 2026 года",
+    ]:
+        assert parse_reminder(f"напомни {expression} дело", now) is None
+    assert parse_reminder("напомни завтра 123 дела", now).text == "123 дела"
+
+
+def test_pages_limit_preview_and_reach_last(tmp_path, monkeypatch):
+    monkeypatch.setattr(handler, "_now", lambda: NOW)
+    records = [
+        add_reminder(
+            tmp_path, 1, Reminder(NOW + timedelta(days=i + 1), "!" * 500), now=NOW
+        )
+        for i in range(21)
+    ]
+    for count in (1, 5, 6, 21):
+        page = (count - 1) // 5
+        text, keyboard = handler._render_list(records[:count], page)
+        assert f"Страница {page + 1}/{page + 1}" in text
+        assert f"{count}." in text
+        assert len(text) < 2000
+        assert all(
+            len(button.callback_data.encode()) <= 64
+            for row in keyboard.inline_keyboard
+            for button in row
+        )
+    assert len(records[-1].text) == 500
+
+
+@pytest.mark.asyncio
+async def test_ticker_retries_mark_without_resending_and_continues(
+    tmp_path, monkeypatch
+):
+    import asyncio
+
+    first = add_reminder(
+        tmp_path, 1, Reminder(NOW - timedelta(minutes=1), "one"), now=NOW
+    )
+    add_reminder(tmp_path, 1, Reminder(NOW - timedelta(minutes=1), "two"), now=NOW)
+    sent = []
+    real_mark = handler.mark_sent
+    attempts = 0
+
+    async def send(*args, **kwargs):
+        sent.append(kwargs["text"])
+
+    def mark(path, reminder_id, **kwargs):
+        nonlocal attempts
+        if reminder_id == first.id:
+            attempts += 1
+            if attempts < 3:
+                raise OSError("disk unavailable")
+        real_mark(path, reminder_id, **kwargs)
+
+    sleeps = 0
+
+    async def sleep(_):
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(handler, "send_text", send)
+    monkeypatch.setattr(handler, "mark_sent", mark)
+    monkeypatch.setattr(handler.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await handler.run_reminder_ticker(None, tmp_path, now_fn=lambda: NOW)
+    assert sent == ["⏰ Напоминание: one", "⏰ Напоминание: two"]
+    assert attempts == 3 and not list_pending(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_second_page_navigation_and_change_time(tmp_path, monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    from d_brain import clock
+
+    monkeypatch.setattr(clock, "_configured", True)
+    monkeypatch.setattr(clock, "_owner_zone", ZoneInfo("Europe/Moscow"))
+    records = [
+        add_reminder(
+            tmp_path, 1, Reminder(NOW + timedelta(days=i + 1), f"дело {i}"), now=NOW
+        )
+        for i in range(6)
+    ]
+    monkeypatch.setattr(handler, "_now", lambda: NOW)
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    answers, edits, replies = [], [], []
+
+    async def ack(text="", **kwargs):
+        answers.append(text)
+
+    async def edit(message, text, **kwargs):
+        edits.append((text, kwargs))
+
+    async def reply(message, text, **kwargs):
+        replies.append(text)
+
+    async def edit_message_text(**kwargs):
+        edits.append((kwargs["text"], kwargs))
+
+    monkeypatch.setattr(handler, "edit_text", edit)
+    monkeypatch.setattr(handler, "answer_text", reply)
+    bot = SimpleNamespace(edit_message_text=edit_message_text)
+    msg = SimpleNamespace(chat=SimpleNamespace(id=1), message_id=7, date=NOW, bot=bot)
+    query = SimpleNamespace(data="rem:page:1", message=msg, answer=ack)
+    state = State({})
+    await handler.handle_reminder_action(query, state)
+    assert "дело 5" in edits[-1][0]
+    query.data = edits[-1][1]["reply_markup"].inline_keyboard[0][2].callback_data
+    await handler.handle_reminder_action(query, state)
+    assert state.data["reminder_id"] == records[5].id
+    await handler.apply_reminder_time(msg, "завтра в 9:5", state)
+    assert state.current is not None
+    await handler.apply_reminder_time(msg, "5 марта 2028 года в 15:00", state)
+    assert list_pending(tmp_path)[-1].due_at == datetime(2028, 3, 5, 12, tzinfo=UTC)
+    assert "Страница 2/2" in edits[-1][0]
+    assert replies[-1] == "Время напоминания изменено"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_postpone_is_applied_once(tmp_path, monkeypatch):
+    import asyncio
+
+    record = add_reminder(
+        tmp_path, 1, Reminder(NOW + timedelta(days=1), "дело"), now=NOW
+    )
+    monkeypatch.setattr(handler, "_now", lambda: NOW)
+    monkeypatch.setattr(
+        handler, "get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+
+    async def ack(text="", **kwargs):
+        answers.append(text)
+
+    async def edit(*args, **kwargs):
+        pass
+
+    answers = []
+    monkeypatch.setattr(handler, "edit_text", edit)
+    _, keyboard = handler._render_list([record])
+    data = keyboard.inline_keyboard[0][1].callback_data
+    message = SimpleNamespace(chat=SimpleNamespace(id=1))
+    await asyncio.gather(
+        *(
+            handler.handle_reminder_action(
+                SimpleNamespace(data=data, message=message, answer=ack)
+            )
+            for _ in range(2)
+        )
+    )
+    assert list_pending(tmp_path)[0].due_at == record.due_at + timedelta(days=1)
+    assert sum(answer == handler._STALE for answer in answers) == 1
+
+
+def test_confirmation_relative_days_at_year_boundary(tmp_path, monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    from d_brain import clock
+
+    monkeypatch.setattr(clock, "_configured", True)
+    monkeypatch.setattr(clock, "_owner_zone", ZoneInfo("Europe/Moscow"))
+    now = datetime(2026, 12, 31, 12, tzinfo=ZoneInfo("Europe/Moscow"))
+    monkeypatch.setattr(handler, "_now", lambda: now)
+    for days, expected in [
+        (0, "сегодня, 31.12.2026"),
+        (1, "завтра, 01.01.2027"),
+        (2, "02.01.2027"),
+    ]:
+        record = add_reminder(
+            tmp_path, 1, Reminder(now + timedelta(days=days), "текст"), now=now
+        )
+        text = handler.format_reminder_confirmation(record)
+        assert expected in text and "12:00" in text and "текст" in text

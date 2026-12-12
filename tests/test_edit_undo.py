@@ -943,3 +943,72 @@ async def test_undo_intent_does_not_block_edit_when_entry_still_exists(
     await edit_handler.handle_edited(_edited(77, text='исправленная', sent=now))
     assert 'исправленная' in storage.read_daily(day)
     assert 'обновлена' in _sent(replies)
+
+async def test_removed_photo_caption_is_idempotent(
+    storage: VaultStorage, vault: Path, replies: AsyncMock
+) -> None:
+    _save(storage, "![[a.jpg]]\n\nПодпись А", 10, 10, kind="[photo]")
+    _log(vault, "photo", 10, caption="Подпись А")
+    message = _edited(10)
+    message.photo = [object()]
+    assert edit_handler._is_editable(message)
+    await edit_handler.handle_edited(message)
+    after = storage.read_daily(DAY)
+    assert "![[a.jpg]]" in after and "Подпись А" not in after
+    await edit_handler.handle_edited(message)
+    assert storage.read_daily(DAY) == after
+
+
+async def test_captionless_photo_edit_does_not_create_entry(
+    storage: VaultStorage, vault: Path, replies: AsyncMock
+) -> None:
+    _save(storage, "![[a.jpg]]", 10, 10, kind="[photo]")
+    _log(vault, "photo", 10, caption="")
+    before = storage.read_daily(DAY)
+    message = _edited(10)
+    message.photo = [object()]
+    await edit_handler.handle_edited(message)
+    assert storage.read_daily(DAY) == before
+    replies.assert_not_awaited()
+
+async def test_removing_caption_after_separate_addition_updates_correction(
+    storage: VaultStorage, vault: Path, replies: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("d_brain.services.session.owner_now", lambda: TODAY)
+    _save(storage, "![[a.jpg]]", 10, 10, kind="[photo]")
+    _log(vault, "photo", 10, caption="")
+    await edit_handler.handle_edited(_edited(10, caption="Временная подпись"))
+    removed = _edited(10)
+    removed.photo = [object()]
+    await edit_handler.handle_edited(removed)
+    today = storage.read_daily(TODAY.date())
+    assert "Подпись удалена" in today
+    assert "Временная подпись" not in today
+    assert today.count("`telegram:1:10:edit`") == 1
+
+async def test_removing_processed_photo_caption_creates_correction(
+    storage: VaultStorage, vault: Path, replies: AsyncMock
+) -> None:
+    _save(storage, "![[a.jpg]]\n\nПодпись А", 10, 10, kind="[photo]")
+    _mark_processed(storage, "## 10:00 [photo]")
+    _log(vault, "photo", 10, caption="Подпись А")
+    before = storage.read_daily(DAY)
+    message = _edited(10)
+    message.photo = [object()]
+    await edit_handler.handle_edited(message)
+    assert storage.read_daily(DAY) == before
+    assert "Подпись удалена" in storage.read_daily(TODAY.date())
+
+@pytest.mark.parametrize("caption", ["Подпись А", ""])
+async def test_removed_caption_without_session_uses_photo_entry(
+    storage: VaultStorage, vault: Path, replies: AsyncMock, caption: str
+) -> None:
+    body = "![[a.jpg]]\n\n" + (caption + "\n\n" if caption else "")
+    body += "AI-описание:\nОписание фото\n\nOCR:\n```text\nтекст\n```"
+    _save(storage, body, 10, 10, kind="[photo]")
+    message = _edited(10)
+    message.photo = [object()]
+    await edit_handler.handle_edited(message)
+    today = storage.read_daily(TODAY.date())
+    assert ("Подпись удалена" in today) == bool(caption)

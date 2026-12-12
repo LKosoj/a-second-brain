@@ -146,9 +146,10 @@ async def test_reminders_list_has_cancel_and_postpone_buttons_within_callback_li
     await reminders_handler.handle_reminders_list(_real_message(text="/reminders"))
 
     data = _keyboard_data(sent[0]["reply_markup"])
-    assert len(data) == 4
+    assert len(data) == 7
     assert all(len(item.encode()) <= 64 for item in data)
-    assert all(item.startswith("rem:") for item in data)
+    assert all(item.startswith("rem:") for item in data[:-1])
+    assert data[-1] == "menu:home"
     assert "позвонить Ивану" in sent[0]["text"]
 
 
@@ -166,7 +167,7 @@ async def test_reminders_list_without_pending_has_no_keyboard(
     await reminders_handler.handle_reminders_list(_real_message(text="/reminders"))
 
     assert sent[0]["text"] == "Нет активных напоминаний"
-    assert sent[0]["reply_markup"] is None
+    assert _keyboard_data(sent[0]["reply_markup"]) == ["menu:home"]
 
 
 def _query(data: str, chat_id: int = CHAT_ID) -> SimpleNamespace:

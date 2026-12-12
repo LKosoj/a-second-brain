@@ -126,7 +126,7 @@ def test_execute_counts_reviewed_separately_from_processed_when_task_is_pending(
     monkeypatch.setattr(
         processor,
         "_reconcile_capture_todoist_tasks",
-        lambda capture, execute: execute.update(
+        lambda capture, execute, day: execute.update(
             {"tasks_pending": [{"content": "Позвонить"}]}
         ),
     )
@@ -1711,7 +1711,7 @@ def test_process_daily_scheduled_preserves_side_effect_order(tmp_path: Path) -> 
         lambda file_name, payload: events.append(f"write:{file_name}")
     )
     processor._reconcile_capture_todoist_tasks = (  # type: ignore[method-assign]
-        lambda capture_data, execute_data: events.append("reconcile-todoist")
+        lambda capture_data, execute_data, day: events.append("reconcile-todoist")
     )
     processor._normalize_saved_thoughts = (  # type: ignore[method-assign]
         lambda execute_data, day: events.append("normalize-thoughts")
@@ -3312,3 +3312,81 @@ def test_pending_count_does_not_duplicate_same_task(tmp_path, monkeypatch):
     assert result["entry_counts"] == {
         "reviewed": 2, "processed": 1, "skipped": 0, "deferred": 1
     }
+
+
+def test_relative_task_due_is_fixed_to_source_day(tmp_path: Path, monkeypatch) -> None:
+    processor = CliProcessor(tmp_path / "vault", todoist_api_key="token")
+    sent = []
+    def fail(tasks, **kwargs):
+        sent.extend(tasks)
+        return []
+    monkeypatch.setattr(processor, "_create_todoist_tasks", fail)
+    capture = {"entries": [
+        {"classification": "task", "task_content": "Первая",
+         "task_due": "завтра в 18:30"},
+        {"classification": "task", "task_content": "Вторая", "task_due": "2028-02-29"},
+    ]}
+    result = {}
+    processor._reconcile_capture_todoist_tasks(capture, result, date(2027, 12, 31))
+    assert [task["due_hint"] for task in sent] == ["2028-01-01 18:30", "2028-02-29"]
+    assert result["tasks_pending"] == sent
+
+
+def test_queued_relative_due_survives_retry_next_day(
+    tmp_path: Path, monkeypatch
+) -> None:
+    processor = CliProcessor(tmp_path / "vault", todoist_api_key="token")
+    monkeypatch.setattr(processor._project_catalog, "get_catalog", lambda **kw: {
+        "available": False, "catalog": None,
+    })
+    monkeypatch.setattr(processor._project_router, "route_task", lambda *a, **k: {})
+    monkeypatch.setattr("d_brain.services.todoist_tasks.time.sleep", lambda _: None)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(json.loads(command[-1])["tasks"][0])
+        if len(calls) <= 3:
+            return subprocess.CompletedProcess(command, 1, "", "offline")
+        return subprocess.CompletedProcess(command, 0, '{"tasks":[{"id":"1"}]}', "")
+
+    monkeypatch.setattr("d_brain.services.todoist_tasks.run_in_process_group", run)
+    capture = {"entries": [{"classification": "task", "task_content": "Первая",
+                            "task_due": "tomorrow 18:30", "task_priority": 2}]}
+    result = {}
+    processor._reconcile_capture_todoist_tasks(capture, result, date(2026, 11, 30))
+    assert processor._load_pending_todoist_tasks()[0]["due_hint"] == "2026-12-01 18:30"
+    processor._retry_pending_todoist_tasks()
+    assert calls[-1]["dueString"] == "2026-12-01 18:30"
+    assert calls[-1]["priority"] == "p2"
+
+
+@pytest.mark.parametrize(
+    "expression, expected_time",
+    [("tomorrow at 9am", "09:00"), ("завтра в 9", "09:00"),
+     ("tomorrow 12 am", "00:00"), ("tomorrow 1:15 PM", "13:15")],
+)
+def test_relative_deadline_with_hour(expression, expected_time):
+    due = CliProcessor._absolute_todoist_due(expression, date(2026, 12, 31))
+    assert due == f"2027-01-01 {expected_time}"
+
+
+@pytest.mark.parametrize("due", ["tomorrow", "завтра в 9", "tomorrow at 9am"])
+def test_legacy_retry_does_not_move_relative_deadline(tmp_path, monkeypatch, due):
+    processor = _todoist_processor(tmp_path)
+    queued = [
+        {"content": "Первая", "due_hint": due},
+        {"content": "Вторая", "due_hint": "2027-01-02"},
+    ]
+    processor._save_pending_todoist_tasks(queued)
+    sent = []
+
+    def run(command, **kwargs):
+        sent.extend(json.loads(command[-1])["tasks"])
+        return subprocess.CompletedProcess(command, 1, "", "offline")
+
+    monkeypatch.setattr("d_brain.services.todoist_tasks.run_in_process_group", run)
+    monkeypatch.setattr("d_brain.services.todoist_tasks.time.sleep", lambda _: None)
+    processor._retry_pending_todoist_tasks()
+    assert "dueString" not in sent[0]
+    assert sent[1]["dueString"] == "2027-01-02"
+    assert processor._load_pending_todoist_tasks() == queued

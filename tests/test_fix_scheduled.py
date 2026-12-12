@@ -1174,3 +1174,32 @@ def test_capture_tolerates_metadata_update_and_defers_only_edited_entry(
     text = daily.read_text(encoding="utf-8")
     assert _status_of(text, "09:00")
     assert not _status_of(text, "10:00")
+
+
+def test_mark_reads_latest_daily_after_lock(tmp_path: Path, monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    from d_brain.services import processor as processor_module
+
+    vault_path = tmp_path / "vault"
+    day = date(2026, 4, 9)
+    daily_file = _two_entry_daily(vault_path, day)
+    processor = CliProcessor(vault_path)
+    claimed = processor._claim_capture_entries(
+        day, {"entries": [{"classification": "reflection"}, {"classification": "idea"}]}
+    )
+    real_lock = processor_module.vault_write_lock
+
+    @contextmanager
+    def append_before_lock(path):
+        with daily_file.open("a", encoding="utf-8") as file:
+            file.write("\n## 11:00 [text]\nnew\n")
+        with real_lock(path) as lock:
+            yield lock
+
+    monkeypatch.setattr(processor_module, "vault_write_lock", append_before_lock)
+    processor._mark_daily_entries_processed(day, claimed)
+    text = daily_file.read_text(encoding="utf-8")
+    assert _status_of(text, "09:00")
+    assert _status_of(text, "10:00")
+    assert not _status_of(text, "11:00")

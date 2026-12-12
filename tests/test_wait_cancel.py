@@ -38,3 +38,33 @@ async def test_wait_prompt_has_deadline_and_button_for_its_own_wait(monkeypatch,
     current = SimpleNamespace(data=second.callback_data, answer=AsyncMock())
     await do.cancel_wait(current, state)
     assert await state.get_state() is None
+
+
+async def test_goal_edit_cancel_only_applies_to_its_own_prompt(monkeypatch, tmp_path):
+    from d_brain.bot import dashboard
+    from d_brain.bot.handlers import menu
+
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, chat_id=1, user_id=1))
+    render = AsyncMock()
+    monkeypatch.setattr(menu, "render_input", render)
+    ctx = SimpleNamespace(
+        data="menu:goaledit",
+        query=SimpleNamespace(answer=AsyncMock()),
+        state=state,
+        bot=AsyncMock(),
+        chat_id=1,
+        message_id=2,
+        settings=SimpleNamespace(vault_path=tmp_path),
+    )
+    await menu._handle_goal_callback(ctx)
+    first = render.await_args.kwargs
+    assert "заменит" in first["text"] and "Жду до" in first["text"]
+    assert dashboard.navigation_row(first["back"])[0][0] == "Отменить"
+    await menu._handle_goal_callback(ctx)
+    second = render.await_args.kwargs
+    await do.cancel_wait(SimpleNamespace(data=first["back"], answer=AsyncMock()), state)
+    assert await state.get_state() == menu.GoalEditState.waiting_for_text.state
+    await do.cancel_wait(
+        SimpleNamespace(data=second["back"], answer=AsyncMock()), state
+    )
+    assert await state.get_state() is None

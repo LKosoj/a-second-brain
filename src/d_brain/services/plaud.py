@@ -990,6 +990,10 @@ class PlaudSyncService:
                 )
             return [item["id"] for item in result.created]
         if result.status is TodoistCreateStatus.UNCONFIRMED:
+            self._unconfirmed_titles.extend(
+                collapse_to_single_line(str(item.get("content") or ""))
+                for item in tasks
+            )
             return None
         return []
 
@@ -1231,7 +1235,7 @@ class PlaudSyncService:
 
         tasks = self._normalize_tasks(verdict)
         created_task_ids: list[str] = []
-        todoist_create = bool(verdict.get("todoist_create"))
+        todoist_create = verdict.get("todoist_create") is True
         owner_confidence = _safe_text(verdict.get("owner_confidence")) or "none"
         tasks_fp = self._todoist_fingerprint(tasks) if tasks else ""
         pending_tasks_fp = _safe_text(
@@ -1516,6 +1520,8 @@ class PlaudSyncService:
                 result["tasks_unconfirmed"] = [{"content": t} for t in titles]
                 result["tasks_unconfirmed_notice"] = "\n".join(
                     [
+                        *([f"Создано задач: **{counters['tasks_created']}**"]
+                          if counters["tasks_created"] else []),
                         "⚠️ Не подтверждено, проверьте в Todoist: "
                         f"**{len(titles)}**",
                         *(f"- {t}" for t in titles if t),

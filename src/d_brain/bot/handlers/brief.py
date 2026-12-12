@@ -74,12 +74,12 @@ async def start_brief_flow(
         await state.update_data(menu_message_id=menu_message_id)
         await render_input(
             cast(Bot, message.bot), chat_id=message.chat.id, message_id=menu_message_id,
-            screen="brief_input", back="menu:brief",
+            screen="brief_input", back=f"wait:cancel:{token}",
             text=(
                 f"**Справка по {label}**\n\n"
                 "Отправь текстом или голосом название или вопрос.\n"
                 f"Жду до {wait_deadline(entered_at)} по твоему времени.\n"
-                "Для отмены нажми «Назад» или отправь `-`."
+                "Для отмены нажми «Отменить» или отправь `-`."
             ),
             vault_path=_optional_vault_path(),
         )

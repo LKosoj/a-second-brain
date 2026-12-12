@@ -168,6 +168,11 @@ VAULT_HEALTH_REPORT_SECTION_RE = re.compile(
 THOUGHT_FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:\s*(.*))?$")
 PROCESS_AUDIT_STATE_TTL_DAYS = 7
 TODOIST_RETRY_RELATIVE_PATH = Path(".session") / "todoist-retry.json"
+_RELATIVE_TASK_DUE = re.compile(
+    r"(today|tomorrow|сегодня|завтра|послезавтра|day after tomorrow)"
+    r"(?:\s+(?:в\s+|at\s+)?(\d{1,2})(?:[:.]([0-5]\d))?(?:\s*(am|pm))?)?",
+    re.IGNORECASE,
+)
 # Block-boundary splitter for _insert_after_first_paragraph (ТЗ 7.4 code
 # review defect 1): keeps the blank-line separators so the text can be
 # reassembled byte-for-byte around the inserted warning.
@@ -1840,8 +1845,14 @@ class CliProcessor:
         if not tasks:
             return []
 
+        # Legacy queued tasks have no source day. Do not reinterpret "tomorrow"
+        # on retry. Keep the original queue intact if this attempt also fails.
+        outgoing = tasks.copy()
+        for index, task in enumerate(pending):
+            if _RELATIVE_TASK_DUE.fullmatch(str(task.get("due_hint") or "").strip()):
+                outgoing[index] = {**task, "due_hint": ""}
         result = create_todoist_tasks(
-            tasks,
+            outgoing,
             vault_path=self.vault_path,
             api_key=self.todoist_api_key,
             extra_env=self._cli_extra_env(),
@@ -1933,10 +1944,33 @@ class CliProcessor:
             return []
         return self._create_todoist_tasks([])
 
+    @staticmethod
+    def _absolute_todoist_due(value: Any, day: date | None) -> Any:
+        if day is None:
+            return value
+        match = _RELATIVE_TASK_DUE.fullmatch(str(value).strip())
+        if not match:
+            return value
+        offset = {
+            "today": 0, "сегодня": 0, "tomorrow": 1, "завтра": 1,
+            "послезавтра": 2, "day after tomorrow": 2,
+        }[match.group(1).lower()]
+        due = (day + timedelta(days=offset)).isoformat()
+        if not match.group(2):
+            return due
+        hour = int(match.group(2))
+        period = match.group(4)
+        if period and 1 <= hour <= 12:
+            hour = hour % 12 + (12 if period.lower() == "pm" else 0)
+        elif period or hour > 23:
+            return value
+        return f"{due} {hour:02d}:{match.group(3) or '00'}"
+
     def _reconcile_capture_todoist_tasks(
         self,
         capture_data: dict[str, Any],
         execute_data: dict[str, Any],
+        day: date | None = None,
     ) -> None:
         """Create capture tasks missing from the execute phase result."""
         if self._carried_unconfirmed_tasks:
@@ -1961,7 +1995,9 @@ class CliProcessor:
             task: dict[str, Any] = {
                 "content": content,
                 "priority": entry.get("task_priority") or 1,
-                "due_hint": entry.get("task_due") or "",
+                "due_hint": self._absolute_todoist_due(
+                    entry.get("task_due") or "", day
+                ),
             }
             entities = entry.get("entities")
             if isinstance(entities, list) and entities:
@@ -2402,51 +2438,45 @@ class CliProcessor:
         # frontmatter-less fixture daily file -- without this, the validated
         # write below rejects that file outright.
         daily_file = self._ensure_daily_file(day)
-        try:
-            original_bytes = daily_file.read_bytes()
-        except FileNotFoundError:
-            return
-        original = original_bytes.decode("utf-8")
-        spans = entry_spans(original)
-        if not spans:
-            return
-
-        marker_line = format_entry_status_comments((ENTRY_STATUS_ALREADY_PROCESSED,))
-        pieces: list[str] = []
-        cursor = 0
-        changed = False
-        for match, block_end in spans:
-            pieces.append(original[cursor : match.end()])
-            block = original[match.end() : block_end]
-            entry_type = normalize_entry_type(match.group("type"))
-            key = (match.group("time"), entry_type, entry_block_digest(block))
-            if (
-                entry_type != "d-brain"
-                and pending[key] > 0
-                and ENTRY_STATUS_ALREADY_PROCESSED not in extract_entry_statuses(block)
-            ):
-                pending[key] -= 1
-                pieces.append(f"\n{marker_line}")
-                changed = True
-            pieces.append(block)
-            cursor = block_end
-        pieces.append(original[cursor:])
-
-        if not changed:
-            return
-
-        candidate = "".join(pieces)
         with vault_write_lock(self.vault_path) as lock:
             try:
-                current_bytes = daily_file.read_bytes()
+                original_bytes = daily_file.read_bytes()
             except FileNotFoundError:
                 return
-            if current_bytes != original_bytes:
-                logger.warning(
-                    "Daily file for %s changed concurrently; skipped processed markers",
-                    day,
-                )
+            original = original_bytes.decode("utf-8")
+            spans = entry_spans(original)
+            if not spans:
                 return
+
+            marker_line = format_entry_status_comments(
+                (ENTRY_STATUS_ALREADY_PROCESSED,)
+            )
+            pieces: list[str] = []
+            cursor = 0
+            changed = False
+            for match, block_end in spans:
+                pieces.append(original[cursor : match.end()])
+                block = original[match.end() : block_end]
+                entry_type = normalize_entry_type(match.group("type"))
+                key = (match.group("time"), entry_type, entry_block_digest(block))
+                if (
+                    entry_type != "d-brain"
+                    and pending[key] > 0
+                    and ENTRY_STATUS_ALREADY_PROCESSED
+                    not in extract_entry_statuses(block)
+                ):
+                    pending[key] -= 1
+                    pieces.append(f"\n{marker_line}")
+                    changed = True
+                pieces.append(block)
+                cursor = block_end
+            pieces.append(original[cursor:])
+
+            if not changed:
+                return
+
+            candidate = "".join(pieces)
+
             try:
                 self._write_vault_markdown(
                     daily_file,
@@ -4923,7 +4953,7 @@ vault answer artifacts, such as matplotlib charts, is allowed.
             {
                 "content": issue["action"],
                 "priority": {"high": 4, "medium": 3, "low": 2}[issue["severity"]],
-                "due_hint": issue["due"],
+                "due_hint": self._absolute_todoist_due(issue["due"], day),
                 "project_hint": issue["project_hint"] or "Inbox",
             }
             for issue in new_issues

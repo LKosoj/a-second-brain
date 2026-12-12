@@ -170,7 +170,13 @@ def test_do_wait_expires_at_exactly_ten_minutes(monkeypatch):
     assert not states.do_wait_expired(1000.001)
 
 
-async def test_direct_command_with_arguments_executes(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "text,expected",
+    [("/do сделать задачу", "сделать задачу"), ("/etc/hosts", "/etc/hosts")],
+)
+async def test_do_executes_inline_or_waiting_prompt(
+    tmp_path, monkeypatch, text, expected
+):
     from d_brain.bot.handlers import do
 
     monkeypatch.setattr(
@@ -180,17 +186,21 @@ async def test_direct_command_with_arguments_executes(tmp_path, monkeypatch):
     monkeypatch.setattr(do, "process_request", run)
     dp = create_dispatcher()
     bot = Bot(token="123456:FAKE-TOKEN-FOR-TESTS-ONLYX")
+    if text == "/etc/hosts":
+        state = dp.fsm.get_context(bot=bot, chat_id=100, user_id=42)
+        await state.set_state(DoCommandState.waiting_for_input)
+        await state.update_data(do_entered_at=time.time())
     message = Message(
         message_id=1,
         date=datetime.now(UTC),
         chat=Chat(id=100, type="private"),
         from_user=User(id=42, is_bot=False, first_name="Test"),
-        text="/do сделать задачу",
+        text=text,
     )
     try:
         await dp.feed_update(bot, Update(update_id=1, message=message))
         assert run.await_count == 1
-        assert run.await_args.args[1] == "сделать задачу"
+        assert run.await_args.args[1] == expected
     finally:
         await bot.session.close()
 
@@ -337,4 +347,57 @@ async def test_button_wait_menu_returns_home_when_expired(tmp_path, monkeypatch)
         assert restored.await_args.kwargs["preferred_message_id"] == 123
     finally:
         release.set()
+        await bot.session.close()
+
+
+@pytest.mark.parametrize(
+    "wait_state,key,command",
+    [
+        ("goal", "goal_entered_at", "/help"),
+        ("find", "find_entered_at", "/stats"),
+        ("reminder", "reminder_entered_at", "/help"),
+    ],
+)
+async def test_new_command_clears_previous_wait_before_dispatch(
+    wait_state, key, command, tmp_path, monkeypatch
+):
+    from d_brain.bot.handlers import commands, menu
+    from d_brain.bot.states import FindCommandState, ReminderTimeState
+
+    monkeypatch.setattr(
+        "d_brain.config.get_settings", lambda: SimpleNamespace(vault_path=tmp_path)
+    )
+    dp = create_dispatcher()
+    bot = Bot(token="123456:FAKE-TOKEN-FOR-TESTS-ONLYX")
+    state = FSMContext(dp.storage, StorageKey(bot_id=bot.id, chat_id=100, user_id=42))
+    states = {
+        "goal": menu.GoalEditState.waiting_for_text,
+        "find": FindCommandState.waiting_for_input,
+        "reminder": ReminderTimeState.waiting_for_input,
+    }
+    await state.set_state(states[wait_state])
+    await state.update_data(**{key: time.time()})
+    target = next(
+        h
+        for h in commands.router.message.handlers
+        if h.callback.__name__ == ("cmd_help" if command == "/help" else "cmd_stats")
+    )
+    seen = []
+
+    async def capture(message, **kwargs):
+        seen.append(await state.get_state())
+
+    monkeypatch.setattr(target, "callback", capture)
+    message = Message(
+        message_id=1,
+        date=datetime.now(UTC),
+        chat=Chat(id=100, type="private"),
+        from_user=User(id=42, is_bot=False, first_name="Test"),
+        text=command,
+    )
+    try:
+        await dp.feed_update(bot, Update(update_id=1, message=message))
+        assert seen == [None]
+        assert await state.get_data() == {}
+    finally:
         await bot.session.close()

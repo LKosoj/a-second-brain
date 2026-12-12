@@ -204,7 +204,7 @@ class DailyWorkflow:
             retry_on_parse_error=False,
         )
         self._execute_data = execute_data
-        self._host._reconcile_capture_todoist_tasks(capture_data, execute_data)
+        self._host._reconcile_capture_todoist_tasks(capture_data, execute_data, day)
         entries = self._host._json_dict_list(capture_data, "entries")
         pending = Counter(
             " ".join(str(task.get("content") or "").split()).casefold()

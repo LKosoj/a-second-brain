@@ -271,8 +271,8 @@ def test_postpone_button_expires_when_target_changes_at_midnight(tmp_path, monke
     monkeypatch.setattr(handler, "_now", lambda: after)
     _, new = handler._render_list([record])
     assert old is not None and new is not None
-    old_cancel, old_postpone = old.inline_keyboard[0]
-    new_cancel, new_postpone = new.inline_keyboard[0]
+    old_cancel, old_postpone, _ = old.inline_keyboard[0]
+    new_cancel, new_postpone, _ = new.inline_keyboard[0]
     assert old_cancel.callback_data == new_cancel.callback_data
     assert old_postpone.callback_data != new_postpone.callback_data
     assert len(old_postpone.callback_data.encode()) <= 64

@@ -58,7 +58,7 @@ _RELATIVE_RE = re.compile(r"^через\s+(\d+)\s+(\w+)[,;:]?\s*", re.IGNORECASE
 _DAY_OFFSETS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
 _DAY_WORD_RE = re.compile(
     r"^(сегодня|завтра|послезавтра)\b\s*"
-    r"(?:в\s+(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*в\s+\d)\s*",
+    r"(?:(?:в\s+|(?=\d{1,2}[:.]))(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*(?:в\s+\d|\d{1,2}[:.]))\s*",
     re.IGNORECASE,
 )
 
@@ -78,7 +78,8 @@ _MONTHS = {
 }
 _DATE_RE = re.compile(
     r"^(\d{1,2})\s+(" + "|".join(_MONTHS) + r")\b\s*"
-    r"(?:в\s+(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*в\s+\d)\s*",
+    r"(?:(\d{4})(?:\s+года?)?\b\s*)?(?!\s*(?:\d{4}\b|года?\b))"
+    r"(?:(?:в\s+|(?=\d{1,2}[:.]))(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*(?:в\s+\d|\d{1,2}[:.]))\s*",
     re.IGNORECASE,
 )
 
@@ -93,7 +94,7 @@ _WEEKDAYS = {
 }
 _WEEKDAY_RE = re.compile(
     r"^во?\s+(" + "|".join(_WEEKDAYS) + r")\b\s*"
-    r"(?:в\s+(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*в\s+\d)\s*",
+    r"(?:(?:в\s+|(?=\d{1,2}[:.]))(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*(?:в\s+\d|\d{1,2}[:.]))\s*",
     re.IGNORECASE,
 )
 
@@ -211,8 +212,10 @@ def _parse_day_word(
 def _parse_date(remainder: str, match: re.Match[str], now: datetime) -> Reminder | None:
     day = int(match.group(1))
     month = _MONTHS[match.group(2).lower()]
-    hour, minute = _clock(match.group(3), match.group(4))
-    for year in range(now.year, now.year + 9):
+    hour, minute = _clock(match.group(4), match.group(5))
+    explicit_year = match.group(3)
+    years = [int(explicit_year)] if explicit_year else range(now.year, now.year + 9)
+    for year in years:
         try:
             due_at = datetime(year, month, day, hour, minute, tzinfo=now.tzinfo)
         except ValueError:

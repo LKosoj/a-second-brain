@@ -2567,3 +2567,32 @@ def test_audit_result_includes_unconfirmed(tmp_path: Path) -> None:
     )
 
     assert [t["content"] for t in result["tasks_unconfirmed"]] == ["Починить"]
+
+
+def test_audit_relative_due_is_fixed_before_retry(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import subprocess
+
+    processor = CliProcessor(tmp_path / "vault", todoist_api_key="token")
+    monkeypatch.setattr(processor, "_run_json_phase", lambda *a, **k: {
+        "issues": [{"title": "Сбой", "severity": "high", "action": "Исправить",
+                    "due": "завтра в 18:30", "project_hint": "Inbox"}],
+    })
+    monkeypatch.setattr(processor._project_catalog, "get_catalog", lambda **kw: {
+        "available": False, "catalog": None,
+    })
+    monkeypatch.setattr(processor._project_router, "route_task", lambda *a, **kw: {})
+    monkeypatch.setattr("d_brain.services.todoist_tasks.time.sleep", lambda _: None)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(json.loads(command[-1])["tasks"][0])
+        if len(calls) <= 3:
+            return subprocess.CompletedProcess(command, 1, "", "offline")
+        return subprocess.CompletedProcess(command, 0, '{"tasks":[{"id":"1"}]}', "")
+
+    monkeypatch.setattr("d_brain.services.todoist_tasks.run_in_process_group", run)
+    processor.audit_cycle_result(cycle_name="daily", day=date(2027, 12, 31), result={})
+    assert processor._load_pending_todoist_tasks()[0]["due_hint"] == "2028-01-01 18:30"
+    processor._retry_pending_todoist_tasks()
+    assert calls[-1]["dueString"] == "2028-01-01 18:30"

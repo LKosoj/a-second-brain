@@ -2485,7 +2485,7 @@ def test_create_todoist_tasks_env_is_allowlisted(
 
 
 def _sync_with_todoist_result(
-    tmp_path: Path, frozen_clock: datetime, monkeypatch, result
+    tmp_path: Path, frozen_clock: datetime, monkeypatch, result, permission=True
 ) -> dict[str, object]:
     vault_path = tmp_path / "vault"
     (vault_path.parent / "skills/dbrain-processor/references").mkdir(parents=True)
@@ -2513,7 +2513,7 @@ def _sync_with_todoist_result(
         {
             "context_type": "personal_memo",
             "archive": True,
-            "todoist_create": True,
+            "todoist_create": permission,
             "owner_confidence": "high",
             "reason": "owner task",
             "tasks": [
@@ -2556,6 +2556,7 @@ def test_plaud_sync_reports_unconfirmed_todoist_tasks(
         {"content": "Вторая"},
     ]
     assert result["tasks_unconfirmed_notice"] == (
+        "Создано задач: **1**\n"
         "⚠️ Не подтверждено, проверьте в Todoist: **2**\n"
         "- Позвонить - подделка\n- Вторая"
     )
@@ -2583,3 +2584,28 @@ def test_plaud_sync_omits_unconfirmed_when_all_confirmed(
     assert result["tasks_created"] == 1
     assert "tasks_unconfirmed" not in result
     assert "tasks_unconfirmed_notice" not in result
+
+
+def test_plaud_sync_reports_fully_unknown_tasks(
+    tmp_path: Path, frozen_clock: datetime, monkeypatch
+) -> None:
+    from d_brain.services.todoist_tasks import TodoistCreateResult, TodoistCreateStatus
+
+    result = _sync_with_todoist_result(
+        tmp_path, frozen_clock, monkeypatch,
+        TodoistCreateResult(TodoistCreateStatus.UNCONFIRMED, [], "fp", "timeout"),
+    )
+    assert result["tasks_unconfirmed"] == [{"content": "Отправить письмо"}]
+    assert "Отправить письмо" in result["tasks_unconfirmed_notice"]
+
+
+@pytest.mark.parametrize("permission", [False, "true", "false", 1, 0, None])
+def test_plaud_requires_boolean_true(tmp_path, frozen_clock, monkeypatch, permission):
+    from d_brain.services.todoist_tasks import TodoistCreateResult, TodoistCreateStatus
+
+    result = _sync_with_todoist_result(
+        tmp_path, frozen_clock, monkeypatch,
+        TodoistCreateResult(TodoistCreateStatus.CREATED, [{"id": "1"}], "fp"),
+        permission,
+    )
+    assert result["tasks_created"] == 0
