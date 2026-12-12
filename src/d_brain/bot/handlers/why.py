@@ -25,7 +25,13 @@ from aiogram.types import (
 )
 
 from d_brain.bot.replies import answer_rich_text, answer_text
-from d_brain.bot.states import WhyCommandState, wait_expired, wait_started_at
+from d_brain.bot.states import (
+    WhyCommandState,
+    wait_cancel_button,
+    wait_deadline,
+    wait_expired,
+    wait_started_at,
+)
 from d_brain.bot.voice_input import pick_voice_media
 from d_brain.config import get_settings
 from d_brain.services.compiled_why import (
@@ -42,13 +48,17 @@ logger = logging.getLogger(__name__)
 
 async def start_why_flow(message: Message, state: FSMContext) -> None:
     """Prompt the user for the next /why query."""
-    await state.update_data(why_entered_at=wait_started_at())
+    entered_at = wait_started_at()
+    token, keyboard = wait_cancel_button()
+    await state.update_data(why_entered_at=entered_at, wait_cancel_token=token)
     await state.set_state(WhyCommandState.waiting_for_input)
     await answer_text(
         message,
         "🔍 **Почему страница так говорит?**\n\n"
         "Отправь текстом или голосом название решения, темы, проекта или страницы.\n"
+        f"Жду до {wait_deadline(entered_at)} по твоему времени.\n"
         "Повтори `/why` или отправь `-`, чтобы отменить.",
+        reply_markup=keyboard,
     )
 
 

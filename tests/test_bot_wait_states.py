@@ -34,7 +34,9 @@ class Harness:
 
         async def fake_create(message, text):  # noqa: ANN001, ANN202
             self.saved.append(text)
-            return SimpleNamespace(due_at=datetime(2026, 1, 2, 9, 0), text=text)
+            return SimpleNamespace(
+                id="r1", due_at=datetime(2026, 1, 2, 9, 0), text=text
+            )
 
         async def fake_why(message, query, state):  # noqa: ANN001, ANN202
             self.processed.append(query)

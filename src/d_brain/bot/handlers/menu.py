@@ -4,6 +4,7 @@ import asyncio
 import logging
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
@@ -44,7 +45,9 @@ from d_brain.bot.dashboard import (
 )
 from d_brain.bot.handlers.brief import start_brief_flow
 from d_brain.bot.handlers.do import start_do_flow
+from d_brain.bot.handlers.find import start_find_flow
 from d_brain.bot.handlers.process import run_full_process, run_interactive_process
+from d_brain.bot.handlers.reminders import handle_reminders_list
 from d_brain.bot.handlers.tasks import show_tasks
 from d_brain.bot.replies import (
     answer_callback_once,
@@ -77,6 +80,7 @@ from d_brain.services.decisions_queue import (
 )
 from d_brain.services.file_browser import FileBrowserError
 from d_brain.services.frontmatter import write_validated_vault_markdown
+from d_brain.services.vault_find import resolve_findable_file
 from d_brain.services.vault_lock import VaultLockTimeout, vault_write_lock
 from d_brain.services.vault_map import export_vault_map
 
@@ -338,6 +342,44 @@ async def handle_goal_input(message: Message, state: FSMContext) -> None:
 async def _handle_core_callback(ctx: _CallbackContext) -> bool:
     """Handle home, sections, tasks, stats, processing, /do, vaultmap, close."""
     data = ctx.data
+    if data == "menu:today" or data.startswith("menu:daily:"):
+        raw_day = (
+            owner_today().isoformat()
+            if data == "menu:today" else data.removeprefix("menu:daily:")
+        )
+        try:
+            day = date.fromisoformat(raw_day)
+            if day.isoformat() != raw_day:
+                raise ValueError
+        except ValueError:
+            await ctx.query.answer("Некорректная дата.")
+            return True
+        path = await asyncio.to_thread(
+            resolve_findable_file, ctx.settings.vault_path, f"daily/{raw_day}.md"
+        )
+        if path is None:
+            await ctx.query.answer("Записей за этот день пока нет.")
+            return True
+        await ctx.query.answer()
+        await ctx.bot.send_document(chat_id=ctx.chat_id, document=FSInputFile(path))
+        return True
+
+    if data == "menu:find":
+        await ctx.query.answer()
+        await start_find_flow(ctx.message, ctx.state)
+        return True
+
+    if data == "menu:reminders":
+        await ctx.query.answer()
+        await handle_reminders_list(ctx.message)
+        return True
+
+    if data == "menu:reporttasks":
+        await ctx.query.answer()
+        sent = await ctx.bot.send_message(ctx.chat_id, "Открываю…")
+        await show_tasks(ctx.bot, ctx.chat_id, sent.message_id)
+        return True
+
     if data == "menu:tasks":
         if ctx.session.task_busy:
             await ctx.query.answer("Подождите, список задач обновляется.")

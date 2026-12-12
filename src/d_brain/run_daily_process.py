@@ -18,6 +18,8 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
 from d_brain.clock import owner_now
 from d_brain.config import get_settings, parse_clock_time
 from d_brain.services.frontmatter import ensure_run_identity
@@ -194,7 +196,9 @@ def _build_scheduled_digest(
         if str(item).strip()
     ]
 
-    if "error" in result:
+    if "error" in result and execute_payload:
+        result = {**result, "daily": result, "daily_error": result["error"]}
+    if "error" in result and not execute_payload:
         error_text = str(result["error"]).strip() or "unknown error"
         return "\n".join(
             [
@@ -202,6 +206,8 @@ def _build_scheduled_digest(
                 "",
                 "Ежедневная обработка завершилась с ошибкой.",
                 f"`{error_text}`",
+                *([str(result["disabled_steps_notice"])]
+                  if result.get("disabled_steps_notice") else []),
                 *([f"Вчера: `{result['previous_daily_error']}`"]
                   if result.get("previous_daily_error") else []),
             ]
@@ -217,29 +223,61 @@ def _build_scheduled_digest(
 
     daily_error = str(result.get("daily_error") or "").strip()
     lines = [heading, ""]
+    if daily_error:
+        lines.extend(["**Ежедневная обработка: ошибка**", f"`{daily_error}`"])
+    disabled_notice = str(result.get("disabled_steps_notice") or "").strip()
+    if disabled_notice:
+        lines.append(disabled_notice)
+    tasks_pending = _dict_list(execute_payload, "tasks_pending")
+    tasks_unconfirmed = [
+        *_dict_list(execute_payload, "tasks_unconfirmed"),
+        *[item for key in ("retry_tasks_unconfirmed", "audit_tasks_unconfirmed")
+          for item in result.get(key, []) if isinstance(item, dict)],
+    ]
+    if tasks_pending:
+        lines.append(
+            f"⚠️ Не отправлено в Todoist (ждёт повтора): **{len(tasks_pending)}**"
+        )
+    if tasks_unconfirmed:
+        lines.append(
+            f"⚠️ Не подтверждено, проверьте в Todoist: **{len(tasks_unconfirmed)}**"
+        )
+        lines.extend(_render_list_preview([
+            str(task.get("content") or "") for task in tasks_unconfirmed
+        ]))
+    if takeaways_error:
+        lines.append(f"⚠️ выводы не сформированы: {takeaways_error}")
+    for cycle in periodic_cycles:
+        if isinstance(cycle, dict) and isinstance(cycle.get("result"), dict):
+            cycle_error = cycle["result"].get("error")
+            if cycle_error:
+                label = cycle.get("label") or cycle.get("name")
+                lines.append(f"⚠️ {label}: ошибка (`{cycle_error}`)")
+    if len(lines) > 2:
+        lines.append("")
     previous = result.get("previous_daily")
     if isinstance(previous, dict):
         previous_error = result.get("previous_daily_error")
         if previous_error:
             lines.append(f"Вчера: ошибка `{previous_error}`")
-        else:
-            counts = previous.get("entry_counts", {})
+        counts = previous.get("entry_counts", {})
+        if counts:
             lines.append(
                 f"Вчера: обработано {counts.get('processed', 0)}, "
                 f"пропущено {counts.get('skipped', 0)}, "
                 f"отложено {counts.get('deferred', 0)}"
             )
-            previous_execute = previous.get("execute_data", {})
-            for key, label in (
-                ("tasks_created", "Созданы задачи"),
-                ("tasks_pending", "Ждут повтора"),
-                ("tasks_unconfirmed", "Не подтверждены"),
-            ):
-                titles = [str(task.get("content") or "").strip()
-                          for task in _dict_list(previous_execute, key)]
-                titles = [title for title in titles if title]
-                if titles:
-                    lines.append(f"Вчера — {label}: {', '.join(titles)}")
+        previous_execute = previous.get("execute_data", {})
+        for key, label in (
+            ("tasks_created", "Созданы задачи"),
+            ("tasks_pending", "Ждут повтора"),
+            ("tasks_unconfirmed", "Не подтверждены"),
+        ):
+            titles = [str(task.get("content") or "").strip()
+                      for task in _dict_list(previous_execute, key)]
+            titles = [title for title in titles if title]
+            if titles:
+                lines.append(f"Вчера — {label}: {', '.join(titles)}")
         lines.append("")
     counts = daily_result.get("entry_counts")
     if isinstance(counts, dict) and counts:
@@ -249,11 +287,11 @@ def _build_scheduled_digest(
             f"отложено {counts.get('deferred', 0)}"
         )
     if daily_error:
-        # Only the daily part failed: say so, and still show the rest below.
-        lines.extend(["**Ежедневная обработка: ошибка**", f"`{daily_error}`"])
-        disabled_notice = str(result.get("disabled_steps_notice") or "").strip()
-        if disabled_notice:
-            lines.extend(["", disabled_notice])
+        if execute_payload:
+            lines.append(
+                f"Результаты до ошибки: задач: **{len(tasks_created)}** | "
+                f"мыслей: **{len(thoughts_saved)}** | CRM: **{len(crm_updated)}**"
+            )
     elif daily_empty:
         lines.append(f"{day_label} новых записей не было.")
     else:
@@ -262,27 +300,6 @@ def _build_scheduled_digest(
         lines.append(
             f"{prefix}задач: **{len(tasks_created)}** | "
             f"мыслей: **{len(thoughts_saved)}** | CRM: **{len(crm_updated)}**"
-        )
-
-    # Tasks that never reached Todoist (or whose creation was not confirmed)
-    # must stay visible: otherwise the owner believes they are tracked.
-    tasks_pending = _dict_list(execute_payload, "tasks_pending")
-    tasks_unconfirmed = [
-        *_dict_list(execute_payload, "tasks_unconfirmed"),
-        *[
-            item
-            for key in ("retry_tasks_unconfirmed", "audit_tasks_unconfirmed")
-            for item in result.get(key, [])
-            if isinstance(item, dict)
-        ],
-    ]
-    if tasks_pending:
-        lines.append(
-            f"⚠️ Не отправлено в Todoist (ждёт повтора): **{len(tasks_pending)}**"
-        )
-    if tasks_unconfirmed:
-        lines.append(
-            f"⚠️ Не подтверждено, проверьте в Todoist: **{len(tasks_unconfirmed)}**"
         )
 
     if (
@@ -299,9 +316,6 @@ def _build_scheduled_digest(
     ):
         lines.extend(["", f"{day_label} ничего нового."])
         return "\n".join(lines)
-
-    if takeaways_error:
-        lines.extend(["", f"⚠️ выводы не сформированы: {takeaways_error}"])
 
     takeaway_lines = [
         f"- {' '.join(item.split())}"
@@ -347,8 +361,8 @@ def _build_scheduled_digest(
             if not isinstance(cycle_result, dict):
                 cycle_result = {}
             if "error" in cycle_result:
-                status = f"- {label}: ошибка (`{str(cycle_result['error'])}`)"
-            elif cycle_result.get("summary_path"):
+                continue
+            if cycle_result.get("summary_path"):
                 status = f"- {label}: `{str(cycle_result['summary_path'])}`"
             elif cycle_result.get("note_path"):
                 status = f"- {label}: `{str(cycle_result['note_path'])}`"
@@ -444,8 +458,9 @@ def _notify_scheduled_digest(
         day,
         result,
         (result.get("daily") or {}).get("execute_data", {})
-        if ("previous_daily" in result or result.get("empty_daily")
-            or result.get("daily_error"))
+        if isinstance(result.get("daily"), dict)
+        else result.get("execute_data", {})
+        if "error" in result or result.get("empty_daily")
         else _load_execute_payload(vault_path),
         takeaways=takeaways,
         takeaways_error=takeaways_error,
@@ -456,7 +471,13 @@ def _notify_scheduled_digest(
             f"{digest}\n\nrun_id: {run_id} "
             f"(откат: a-second-brain recover {run_id} --vault {vault_path})"
         )
-    send_telegram_text_sync(digest, rich="error" not in result)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="Подробнее · дневник", callback_data=f"menu:daily:{day.isoformat()}"
+        ),
+        InlineKeyboardButton(text="Проверить задачи", callback_data="menu:reporttasks"),
+    ]])
+    send_telegram_text_sync(digest, rich="error" not in result, reply_markup=keyboard)
 
 
 def _run_processor_cycle(processor: Any, day: date, mode: str) -> dict[str, Any]:

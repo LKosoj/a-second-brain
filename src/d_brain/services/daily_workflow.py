@@ -121,12 +121,24 @@ class DailyWorkflow:
                     processed_entries=processed_entries,
                 )
 
-            execute_data = self._execute(target_day, capture_data, snapshot)
-            return self._reflect(
-                target_day,
-                execute_data,
-                processed_entries=execute_data["entry_counts"]["processed"],
-            )
+            self._execute_data: dict[str, Any] = {}
+            try:
+                execute_data = self._execute(target_day, capture_data, snapshot)
+                return self._reflect(
+                    target_day,
+                    execute_data,
+                    processed_entries=execute_data["entry_counts"]["processed"],
+                )
+            except Exception as exc:
+                logger.exception("Daily processing failed after execution began")
+                counts = self._execute_data.get("entry_counts", {})
+                return {
+                    "error": str(exc) or "Processing failed",
+                    "processed_entries": counts.get("processed", 0),
+                    "entry_counts": counts,
+                    "execute_data": self._execute_data,
+                    "mode": SCHEDULED_MODE,
+                }
 
     @staticmethod
     def _empty_result(mode: str) -> dict[str, Any]:
@@ -191,6 +203,7 @@ class DailyWorkflow:
             phase_name="execute",
             retry_on_parse_error=False,
         )
+        self._execute_data = execute_data
         self._host._reconcile_capture_todoist_tasks(capture_data, execute_data)
         entries = self._host._json_dict_list(capture_data, "entries")
         pending = Counter(
@@ -204,22 +217,25 @@ class DailyWorkflow:
         skipped = (
             sum(entry.get("classification") == "skip" for entry in entries) - deferred
         )
+        deferred_task_entries = []
         for entry in entries:
             content = " ".join(str(entry.get("task_content") or "").split()).casefold()
             if entry.get("classification") == "task" and pending[content]:
                 deferred += 1
+                deferred_task_entries.append(content)
                 pending[content] -= 1
+        execute_data["deferred_task_entries"] = deferred_task_entries
         execute_data["entry_counts"] = {
             "reviewed": len(entries),
             "processed": len(entries) - skipped - deferred,
             "skipped": skipped,
             "deferred": deferred,
         }
-        self._host._write_session_json("execute.json", execute_data)
-        self._host._normalize_saved_thoughts(execute_data, day=day)
         # Deferred tasks (tasks_pending) are delivered by the retry file, so
         # their entries are marked too; re-classifying them would duplicate.
         self._host._mark_daily_entries_processed(day, claimed_entries)
+        self._host._write_session_json("execute.json", execute_data)
+        self._host._normalize_saved_thoughts(execute_data, day=day)
         return execute_data
 
     def _reflect(

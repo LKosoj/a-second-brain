@@ -293,7 +293,7 @@ def test_fresh_daily_fallback_avoids_duplicates_with_qmd(vault, monkeypatch) -> 
     hits = find_in_vault(vault, "релиз")
 
     assert [h.rel_path for h in hits] == ["daily/2026-06-15.md", "notes/a.md"]
-    assert hits[0].title == "Сегодня"
+    assert hits[0].title == "2026-06-15"
 
 
 def test_fresh_daily_fallback_works_when_qmd_unavailable(vault, monkeypatch) -> None:  # noqa: ANN001
@@ -431,7 +431,7 @@ class FakeBot:
 def _stub(monkeypatch, vault: Path, hits=None, exc=None):  # noqa: ANN001, ANN202
     calls: list[tuple[str, str]] = []
 
-    def fake_find(vault_path, query):  # noqa: ANN001, ANN202
+    def fake_find(vault_path, query, **kwargs):  # noqa: ANN001, ANN202
         calls.append((str(vault_path), threading.current_thread().name))
         calls.append(query)  # type: ignore[arg-type]
         if exc is not None:
@@ -826,9 +826,76 @@ async def test_partial_search_warning_keeps_result_buttons(vault, monkeypatch):
     _stub(monkeypatch, vault)
     monkeypatch.setattr(
         find_handler, "search_in_vault",
-        lambda *args: FindSearchResult(tuple(HITS), 2, False, partial=True),
+        lambda *args, **kwargs: FindSearchResult(tuple(HITS), 2, False, partial=True),
     )
     message, state = FakeMessage(), FakeState()
     await find_handler.process_find_request(message, "тема", state)
     assert "только за сегодня и вчера" in message.answers[-1][0]
     assert state.data["find_results"] == [hit.rel_path for hit in HITS]
+
+
+def test_fresh_sixth_is_same_before_and_after_indexing(monkeypatch, vault):
+    fresh = FindHit("daily/2026-06-15.md", "day", "fresh")
+    others = [FindHit(f"notes/{i}.md", str(i), "x") for i in range(7)]
+    monkeypatch.setattr(vault_find, "_search_fresh_daily", lambda *a, **k: [fresh])
+    monkeypatch.setattr(
+        vault_find, "_search_qmd_hits", lambda *a, **k: (others, set())
+    )
+    before = vault_find.search_in_vault(vault, "q", limit=20)
+    indexed = others[:5] + [fresh] + others[5:]
+    monkeypatch.setattr(
+        vault_find, "_search_qmd_hits", lambda *a, **k: (indexed, set())
+    )
+    after = vault_find.search_in_vault(vault, "q", limit=20)
+    assert before.hits == after.hits
+    assert before.hits[4] == fresh
+    assert len({hit.rel_path for hit in before.hits}) == len(before.hits)
+    assert fresh in vault_find.search_in_vault(vault, "q", limit=2).hits
+
+
+@pytest.mark.parametrize("count", [5, 6, 12])
+async def test_search_pages_and_stale_buttons(vault, monkeypatch, count):
+    hits = [FindHit(f"notes/{i}.md", str(i), "x") for i in range(count)]
+    _stub(monkeypatch, vault, hits)
+    message, state = FakeMessage(), FakeState()
+    await find_handler.process_find_request(message, "q", state)
+    markup = message.answers[-1][1]["reply_markup"]
+    assert len(markup.inline_keyboard[0]) == 5
+    assert (len(markup.inline_keyboard) == 2) == (count > 5)
+    if count == 5:
+        return
+    token = state.data["find_token"]
+    edited = []
+
+    async def edit(message, text, **kwargs):
+        edited.append((text, kwargs))
+
+    monkeypatch.setattr(find_handler, "edit_text", edit)
+    query = FakeCallback(f"find:page:{token}:1", message)
+    await find_handler.handle_find_page(query, state)
+    assert f": {count}" in edited[-1][0]
+    assert "**6." in edited[-1][0]
+    button = edited[-1][1]["reply_markup"].inline_keyboard[0][0]
+    assert button.callback_data.endswith(":5")
+    if count > 10:
+        await find_handler.handle_find_page(
+            FakeCallback(f"find:page:{token}:2", message), state
+        )
+        assert "**11." in edited[-1][0]
+    await find_handler.process_find_request(FakeMessage(), "q", state)
+    old = FakeCallback(f"find:page:{token}:1", message)
+    await find_handler.handle_find_page(old, state)
+    assert old.answer_calls[-1][1] is True
+
+
+def test_both_recent_days_fit_on_the_first_page(vault, monkeypatch):
+    fresh = [FindHit(f"daily/{day}.md", day, "q") for day in ("today", "yesterday")]
+    older = [FindHit(f"notes/{i}.md", str(i), "q") for i in range(6)]
+    monkeypatch.setattr(vault_find, "_search_fresh_daily", lambda *a: fresh)
+    monkeypatch.setattr(
+        vault_find, "_search_qmd_hits", lambda *a, **k: (older + fresh, set())
+    )
+    result = vault_find.search_in_vault(vault, "q", limit=20)
+    assert result.hits[:5] == tuple(older[:3] + fresh)
+    assert len(result.hits) == 8
+    assert vault_find.search_in_vault(vault, "q", limit=1).hits == (fresh[0],)

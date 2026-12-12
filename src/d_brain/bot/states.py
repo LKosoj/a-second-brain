@@ -1,9 +1,11 @@
 """Bot FSM states."""
 
+import secrets
 import time
 from datetime import UTC, datetime
 
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from d_brain.clock import to_owner
 
@@ -44,6 +46,14 @@ def wait_deadline(entered_at: float) -> str:
     return to_owner(deadline).strftime("%d.%m %H:%M")
 
 
+def wait_cancel_button() -> tuple[str, InlineKeyboardMarkup]:
+    """Give this specific wait its own cancellation button."""
+    token = secrets.token_hex(8)
+    return token, InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Отменить", callback_data=f"wait:cancel:{token}")
+    ]])
+
+
 class DoCommandState(StatesGroup):
     """States for /do command flow."""
 
@@ -69,3 +79,9 @@ class BriefCommandState(StatesGroup):
 
     # Waiting for the query text after a brief-type button was tapped.
     waiting_for_query = State()
+
+
+class ReminderTimeState(StatesGroup):
+    """Waiting for a new time for one reminder."""
+
+    waiting_for_input = State()

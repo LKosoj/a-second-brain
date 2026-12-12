@@ -14,6 +14,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     BufferedInputFile,
+    InlineKeyboardMarkup,
     InputRichMessage,
     Message,
 )
@@ -284,6 +285,7 @@ async def send_rich_text(
             chat_id=chat_id,
             document=document,
             caption=None,
+            reply_markup=kwargs.get("reply_markup"),
         )
 
     payload = dict(kwargs)
@@ -319,12 +321,14 @@ async def _send_telegram_text_to_target(
     *,
     parse_mode: str | None = None,
     rich: bool = False,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
     """Send one Telegram message and always close the bot session."""
     bot = Bot(token=token)
     try:
         sender = send_rich_text if rich else send_text
-        await sender(bot, chat_id=chat_id, text=text, parse_mode=parse_mode)
+        kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
+        await sender(bot, chat_id=chat_id, text=text, parse_mode=parse_mode, **kwargs)
     finally:
         await bot.session.close()
 
@@ -334,15 +338,18 @@ async def send_telegram_text(
     *,
     parse_mode: str | None = None,
     rich: bool = False,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
     """Send one Telegram message to the configured owner."""
     token, chat_id = _owner_telegram_target()
+    kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
     await _send_telegram_text_to_target(
         token,
         chat_id,
         text,
         parse_mode=parse_mode,
         rich=rich,
+        **kwargs,
     )
 
 
@@ -351,13 +358,16 @@ def send_telegram_text_sync(
     *,
     parse_mode: str | None = None,
     rich: bool = False,
+    reply_markup: InlineKeyboardMarkup | None = None,
 ) -> None:
     """Synchronous owner-target wrapper for CLI entrypoints."""
+    kwargs = {"reply_markup": reply_markup} if reply_markup is not None else {}
     asyncio.run(
         send_telegram_text(
             text,
             parse_mode=parse_mode,
             rich=rich,
+            **kwargs,
         )
     )
 

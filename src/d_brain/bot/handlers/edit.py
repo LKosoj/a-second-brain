@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import date, datetime
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -158,10 +158,14 @@ async def handle_edited(message: Message) -> None:
             logger.debug("Edit of message %s has no saved entry", message.message_id)
             return
         if undone:
-            # Applying it would bring back, as a "correction", the text the
-            # owner has just taken back.
-            await _reply(message, "Запись удалена через /undo, правку не применяю")
-            return
+            storage = VaultStorage(settings.vault_path, settings.content_language)
+            daily = await asyncio.to_thread(storage.read_daily, day)
+            if (
+                storage._find_telegram_entry(daily, source_ref, first_ref_only=False)
+                is None
+            ):
+                await _reply(message, "Запись удалена через /undo, правку не применяю")
+                return
         if record["type"] not in _EDITABLE_TYPES:
             await _reply(message, "Правку этого типа записи не применяю")
             return
@@ -284,7 +288,10 @@ async def cb_undo(callback: CallbackQuery) -> None:
     if parts[1:2] == ["n"] and len(parts) == 2:
         result = "Оставил запись"
     else:
-        day = _undo_day(parts[2]) if len(parts) == 4 and parts[1] == "y" else None
+        day = (
+            _undo_day(parts[2])
+            if len(parts) == 4 and parts[1] in ("y", "o") else None
+        )
         if day is None:
             await callback.answer(_STALE)
             return
@@ -292,22 +299,48 @@ async def cb_undo(callback: CallbackQuery) -> None:
         digest = parts[3]
         try:
             storage = VaultStorage(settings.vault_path, settings.content_language)
+            if parts[1] == "o":
+                summary = await asyncio.to_thread(
+                    storage.last_undoable_entry, day, digest=digest
+                )
+                if summary is None or summary.processed:
+                    await callback.answer(
+                        "Запись уже изменилась, удалена или обработана"
+                    )
+                    return
+                keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="Удалить", callback_data=f"undo:y:{day:%Y%m%d}:{digest}"
+                    ),
+                    InlineKeyboardButton(text="Оставить", callback_data="undo:n"),
+                ]])
+                await callback.answer()
+                if callback.message is not None:
+                    await answer_text(cast(Message, callback.message),
+                        f"Удалить запись {summary.time} [{summary.entry_type}]?\n\n"
+                        f"{summary.preview}\n\nФайлы вложений останутся.",
+                        parse_mode=None, reply_markup=keyboard)
+                return
             # Read before the delete, while the entry is still there; /undo
             # remembers the ref so a later edit of that message is ignored.
-            source_ref = await asyncio.to_thread(
-                storage.entry_ref_by_digest, day, digest
+            source_refs = await asyncio.to_thread(
+                storage.entry_refs_by_digest, day, digest
             )
-            status = await asyncio.to_thread(storage.delete_daily_entry, day, digest)
-            if status == "deleted":
-                session = await asyncio.to_thread(SessionStore, settings.vault_path)
-                await asyncio.to_thread(
-                    session.append,
-                    callback.from_user.id,
-                    "undo",
-                    day=day.isoformat(),
-                    digest=digest,
-                    source_ref=source_ref,
+            if source_refs:
+                summary = await asyncio.to_thread(
+                    storage.last_undoable_entry, day, digest=digest
                 )
+                if summary is not None and not summary.processed:
+                    session = await asyncio.to_thread(SessionStore, settings.vault_path)
+                    await asyncio.to_thread(
+                        session.append,
+                        callback.from_user.id,
+                        "undo",
+                        day=day.isoformat(),
+                        digest=digest,
+                        source_refs=source_refs,
+                    )
+            status = await asyncio.to_thread(storage.delete_daily_entry, day, digest)
         except Exception:
             logger.exception("Failed to undo the last entry")
             await callback.answer("Не удалось удалить, подробности в логе.")

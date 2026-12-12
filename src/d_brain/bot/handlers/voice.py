@@ -13,14 +13,17 @@ from d_brain.bot.handlers.brief import process_brief_request, restore_menu
 from d_brain.bot.handlers.do import process_request
 from d_brain.bot.handlers.find import process_find_request
 from d_brain.bot.handlers.reminders import (
+    apply_reminder_time,
     create_reminder_from_text,
     format_reminder_confirmation,
+    reminder_confirmation_keyboard,
 )
 from d_brain.bot.handlers.why import process_why_request
 from d_brain.bot.replies import answer_text
 from d_brain.bot.states import (
     BriefCommandState,
     FindCommandState,
+    ReminderTimeState,
     WhyCommandState,
     wait_expired,
 )
@@ -140,6 +143,13 @@ async def _route_voice_to_wait_state(
         return False
     data = await state.get_data()
 
+    if current_state == ReminderTimeState.waiting_for_input.state:
+        if wait_expired(data.get("reminder_entered_at")):
+            await state.clear()
+            return False
+        await apply_reminder_time(message, transcript, state)
+        return True
+
     if current_state == FindCommandState.waiting_for_input.state:
         expired = wait_expired(data.get("find_entered_at"))
         await state.clear()
@@ -167,11 +177,7 @@ async def _route_voice_to_wait_state(
             await restore_menu(message, menu_message_id)
         except Exception:
             logger.exception("Failed to restore the dashboard menu")
-        if (
-            expired
-            or not isinstance(brief_type, str)
-            or brief_type not in BRIEF_TYPES
-        ):
+        if expired or not isinstance(brief_type, str) or brief_type not in BRIEF_TYPES:
             return False
         await answer_text(message, f"🎤 {transcript}", parse_mode=None)
         await process_brief_request(message, brief_type, transcript)
@@ -181,9 +187,7 @@ async def _route_voice_to_wait_state(
 
 
 @router.message(
-    lambda m: m.voice is not None
-    or m.audio is not None
-    or m.video_note is not None
+    lambda m: m.voice is not None or m.audio is not None or m.video_note is not None
 )
 async def handle_voice(
     message: Message,
@@ -217,9 +221,7 @@ async def handle_voice(
         transcript = await transcribe_audio(settings, audio_bytes)
 
         if not transcript:
-            await _save_unrecognized(
-                message, settings, storage, file_path, audio_bytes
-            )
+            await _save_unrecognized(message, settings, storage, file_path, audio_bytes)
             return
 
         if await _route_voice_to_wait_state(message, transcript, state):
@@ -256,10 +258,13 @@ async def handle_voice(
                 # record is not a lost recording -- log it like the
                 # confirmation below instead of reaching the outer handler.
                 try:
-                    reply = (
-                        f"🎤 {transcript}\n\n{format_reminder_confirmation(record)}"
+                    reply = f"🎤 {transcript}\n\n{format_reminder_confirmation(record)}"
+                    await answer_text(
+                        message,
+                        reply,
+                        parse_mode=None,
+                        reply_markup=reminder_confirmation_keyboard(record),
                     )
-                    await answer_text(message, reply, parse_mode=None)
                     SessionStore(settings.vault_path).append(
                         message.from_user.id,
                         "voice",

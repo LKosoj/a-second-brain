@@ -394,3 +394,29 @@ async def test_late_album_photo_keeps_its_own_request(album) -> None:
     await photo_handler._album_tasks["g-do"]
 
     assert album.got == [[1], [3]]
+
+@pytest.mark.parametrize('waiting', [False, True])
+@pytest.mark.parametrize('kind', ['photo', 'document'])
+async def test_do_command_in_media_caption_keeps_file_and_request(
+    env, waiting, kind
+) -> None:
+    class State(_State):
+        async def get_state(self):
+            return (
+                do_handler.DoCommandState.waiting_for_input.state if waiting else None
+            )
+
+    message = _message(**{kind: [object()] if kind == 'photo' else object()},
+                       caption='/do объясни', bot=object())
+    await do_handler.cmd_do(message, SimpleNamespace(args='объясни'), State())
+    if kind == 'photo':
+        assert env.prompts[0].startswith('объясни\n\nImage: ')
+    else:
+        assert env.documents == ['объясни']
+
+
+async def test_do_album_caption_command_is_removed(env) -> None:
+    entries = [SimpleNamespace(raw_caption='/do опиши', forwarded=False,
+                               relative_path='attachments/a.jpg')]
+    await do_handler._run_album_request(_message(), entries)
+    assert env.prompts[0].startswith('опиши\n\nImages:')

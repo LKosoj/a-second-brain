@@ -12,12 +12,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import secrets
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import cast
 
 from aiogram import Bot, F, Router
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
@@ -27,12 +31,19 @@ from aiogram.types import (
 
 from d_brain.bot.conversations import is_reply_to_bot
 from d_brain.bot.replies import answer_text, edit_text, send_text
+from d_brain.bot.states import (
+    ReminderTimeState,
+    wait_deadline,
+    wait_expired,
+    wait_started_at,
+)
 from d_brain.clock import owner_now, to_owner
 from d_brain.config import get_settings
 from d_brain.services.reminders import (
     ReminderRecord,
     add_reminder,
     cancel_reminder,
+    change_reminder,
     is_pending_at,
     is_reminder_request,
     list_pending,
@@ -53,8 +64,8 @@ _STALE = "Список устарел, откройте /reminders заново"
 
 
 def format_reminder_confirmation(record: ReminderRecord) -> str:
-    due = record.due_at
-    return f"⏰ Напомню {due:%d.%m} в {due:%H:%M}: {record.text}"
+    due = to_owner(record.due_at)
+    return f"⏰ Напомню {due:%d.%m.%Y} в {due:%H:%M}: {record.text}"
 
 
 async def create_reminder_from_text(
@@ -79,9 +90,9 @@ async def create_reminder_from_text(
 # would drop the reminder. Wait handlers sit earlier in bot/main.py and take
 # their own text first; a reply to the bot continues the dialog, as in voice.py.
 @router.message(
-    lambda m: m.text is not None
-    and is_reminder_request(m.text)
-    and not is_reply_to_bot(m),
+    lambda m: (
+        m.text is not None and is_reminder_request(m.text) and not is_reply_to_bot(m)
+    ),
 )
 async def handle_reminder_text(message: Message) -> None:
     """Parse a "напомни ..." message and save it, or explain why it failed."""
@@ -110,7 +121,12 @@ async def handle_reminder_text(message: Message) -> None:
             parse_mode=None,
         )
         return
-    await answer_text(message, format_reminder_confirmation(record), parse_mode=None)
+    await answer_text(
+        message,
+        format_reminder_confirmation(record),
+        parse_mode=None,
+        reply_markup=reminder_confirmation_keyboard(record),
+    )
 
 
 def _fingerprint(record: ReminderRecord, target: datetime | None = None) -> str:
@@ -123,6 +139,99 @@ def _fingerprint(record: ReminderRecord, target: datetime | None = None) -> str:
     if target is not None:
         raw += f"|{target.isoformat()}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+
+
+def reminder_confirmation_keyboard(record: ReminderRecord) -> InlineKeyboardMarkup:
+    fingerprint = _fingerprint(record)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Изменить время",
+                    callback_data=f"rem:n:{record.id}:{fingerprint}",
+                ),
+                InlineKeyboardButton(
+                    text="Отменить", callback_data=f"rem:x:{record.id}:{fingerprint}"
+                ),
+            ]
+        ]
+    )
+
+
+@router.callback_query(F.data.startswith("rem:w:"))
+async def cancel_reminder_wait(query: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    if await state.get_state() != ReminderTimeState.waiting_for_input.state or data.get(
+        "reminder_wait_token"
+    ) != (query.data or "").removeprefix("rem:w:"):
+        await query.answer(_STALE)
+        return
+    await state.clear()
+    await query.answer("Изменение отменено")
+
+
+async def apply_reminder_time(message: Message, text: str, state: FSMContext) -> None:
+    data = await state.get_data()
+    pending = await _pending_for_chat(message.chat.id)
+    record = next((r for r in pending if r.id == data.get("reminder_id")), None)
+    if record is None or _fingerprint(record) != data.get("reminder_fingerprint"):
+        await state.clear()
+        await answer_text(message, _STALE, parse_mode=None)
+        return
+    expression = text.strip()
+    now = to_owner(message.date)
+    parsed = parse_reminder(f"напомни {expression} напоминание", now)
+    if parsed is None and expression and expression[0].isdigit():
+        parsed = parse_reminder(f"напомни в {expression} напоминание", now)
+    if parsed is None or parsed.text != "напоминание":
+        await answer_text(
+            message, "Не понял время. Например: завтра в 9:30", parse_mode=None
+        )
+        return
+    updated = await asyncio.to_thread(
+        change_reminder,
+        get_settings().vault_path,
+        record.id,
+        message.chat.id,
+        record.due_at,
+        parsed.due_at,
+    )
+    await state.clear()
+    if updated is None:
+        await answer_text(message, _STALE, parse_mode=None)
+        return
+    await answer_text(
+        message,
+        format_reminder_confirmation(updated),
+        parse_mode=None,
+        reply_markup=reminder_confirmation_keyboard(updated),
+    )
+
+
+async def handle_reminder_time_input(message: Message, state: FSMContext) -> None:
+    data = await state.get_data()
+    if wait_expired(data.get("reminder_entered_at")):
+        await state.clear()
+        raise SkipHandler
+    if message.text is None:
+        raise SkipHandler
+    text = message.text.strip()
+    if text.startswith("/"):
+        await state.clear()
+        raise SkipHandler
+    if text == "-":
+        await state.clear()
+        await answer_text(message, "Изменение отменено", parse_mode=None)
+        return
+    await apply_reminder_time(message, text, state)
+
+
+def create_wait_router() -> Router:
+    wait_router = Router(name="reminder-time-wait")
+    wait_router.message.register(
+        handle_reminder_time_input, ReminderTimeState.waiting_for_input
+    )
+    return wait_router
 
 
 def _render_list(
@@ -192,10 +301,12 @@ async def handle_reminders_list(message: Message) -> None:
 
 
 @router.callback_query(F.data.startswith("rem:"))
-async def handle_reminder_action(query: CallbackQuery) -> None:
+async def handle_reminder_action(
+    query: CallbackQuery, state: FSMContext | None = None
+) -> None:
     """Cancel or postpone one reminder from the /reminders list."""
     parts = (query.data or "").split(":")
-    if len(parts) != 4 or parts[1] not in ("c", "p"):
+    if len(parts) != 4 or parts[1] not in ("c", "p", "n", "x"):
         await query.answer("Некорректная кнопка")
         return
     _, action, reminder_id, fingerprint = parts
@@ -209,12 +320,71 @@ async def handle_reminder_action(query: CallbackQuery) -> None:
         pending = await _pending_for_chat(chat.id)
         record = next((r for r in pending if r.id == reminder_id), None)
         now = _now()
-        if record is None or _fingerprint(
-            record, postponed_due_at(record.due_at, now) if action == "p" else None
-        ) != fingerprint:
+        if (
+            record is None
+            or _fingerprint(
+                record, postponed_due_at(record.due_at, now) if action == "p" else None
+            )
+            != fingerprint
+        ):
             await query.answer(_STALE)
             return
 
+        if action == "n":
+            if state is None:
+                await query.answer(_STALE)
+                return
+            entered_at = wait_started_at()
+            token = secrets.token_hex(8)
+            await state.update_data(
+                reminder_id=record.id,
+                reminder_fingerprint=fingerprint,
+                reminder_wait_token=token,
+                reminder_entered_at=entered_at,
+            )
+            await state.set_state(ReminderTimeState.waiting_for_input)
+            wait_keyboard = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="Отменить", callback_data=f"rem:w:{token}"
+                        )
+                    ]
+                ]
+            )
+            await query.answer()
+            await answer_text(
+                cast(Message, query.message),
+                "Введите новое время, например «завтра в 9:30».\n"
+                f"Жду до {wait_deadline(entered_at)} по твоему времени.",
+                parse_mode=None,
+                reply_markup=wait_keyboard,
+            )
+            return
+        # A button on the same reminder supersedes the pending time edit.
+        if (
+            state is not None
+            and await state.get_state() == ReminderTimeState.waiting_for_input.state
+            and (await state.get_data()).get("reminder_id") == reminder_id
+        ):
+            await state.clear()
+        if action == "x":
+            changed = await asyncio.to_thread(
+                change_reminder,
+                settings.vault_path,
+                record.id,
+                chat.id,
+                record.due_at,
+                None,
+            )
+            await query.answer("Отменено" if changed else _STALE)
+            if changed:
+                await edit_text(
+                    cast(Message, query.message),
+                    "Напоминание отменено",
+                    parse_mode=None,
+                )
+            return
         if action == "c":
             done = await asyncio.to_thread(
                 cancel_reminder, settings.vault_path, reminder_id

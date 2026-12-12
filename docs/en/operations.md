@@ -102,11 +102,11 @@ the port to the public internet.
 | `/files` | Browse vault files |
 | `/help` | Show the command list (`/start` shows the same text) |
 
-`/find <query>` runs `qmd search` (keyword search, no model) and shows up to
-five results with a path and a snippet; the "📄 N" buttons send the file. Without
-a query the bot waits for the text for 10 minutes; `-` or a repeated `/find`
-cancels, and commands (`/...`) reset the wait and run as usual. `qmd` must be in `PATH`, otherwise the bot answers that search is
-unavailable. The query is not written to the session or the daily note. Hidden
+`/find <query>` runs `qmd search` (keyword search, no model) and shows five
+results per page. Tap a file number to receive the file. Without a query,
+the bot waits ten minutes for text or voice and displays the deadline.
+Tap Cancel, send `-`, or repeat `/find` to cancel. If `qmd` is unavailable,
+the bot only searches today's and yesterday's daily notes. The query is not written to the session or the daily note. Hidden
 directories (such as `.session`) and `skills/` are never returned. Limits: the
 search matches words (no morphology or meaning), depends on the qmd index (a
 fresh note may not be found yet). qmd normalizes file names in its addresses
@@ -128,6 +128,7 @@ message is already in the daily note, the correction is also added as a
 separate entry. Commands ("/...") are not entries, and an edit does not revive an entry
 removed with `/undo`.
 
+You can write `/do describe this file` directly in a photo or document caption.
 A photo or document sent in `/do` mode is saved as usual (attachment and daily
 entry), and its caption runs as a request on that file. Without a caption the
 bot just reviews the file. The caption of a forwarded message is never treated
@@ -135,7 +136,8 @@ as a request. An album is saved as one entry, and the request runs once over
 all of its photos.
 
 `/reminders` lists pending reminders. Create one with a phrase such as
-"напомни завтра в 9 позвонить".
+"напомни завтра в 9 позвонить". Use the confirmation buttons to change the
+time or cancel the reminder.
 
 ## Service control
 

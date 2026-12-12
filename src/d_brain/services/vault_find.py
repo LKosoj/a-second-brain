@@ -256,8 +256,6 @@ def _extract_matching_snippet(content: str, tokens: list[str]) -> str:
 def _search_fresh_daily(
     vault_path: Path | str,
     query: str,
-    *,
-    exclude: set[str],
 ) -> list[FindHit]:
     """Direct case-insensitive fallback search over today's and yesterday's daily."""
     tokens = _query_tokens(query)
@@ -268,8 +266,6 @@ def _search_fresh_daily(
     for offset in (0, 1):
         day = today - timedelta(days=offset)
         rel_path = f"daily/{day.isoformat()}.md"
-        if rel_path in exclude:
-            continue
         resolved = resolve_findable_file(vault_path, rel_path)
         if resolved is None:
             continue
@@ -367,13 +363,12 @@ def search_in_vault(
 
     qmd_error: FindUnavailable | None = None
     hits: list[FindHit] = []
-    seen: set[str] = set()
     try:
-        hits, seen = _search_qmd_hits(vault_path, query, limit=limit)
+        hits, _ = _search_qmd_hits(vault_path, query, limit=limit)
     except FindUnavailable as exc:
         qmd_error = exc
 
-    fresh_hits = _search_fresh_daily(vault_path, query, exclude=seen)
+    fresh_hits = _search_fresh_daily(vault_path, query)
     if qmd_error is not None:
         if fresh_hits:
             limited = len(fresh_hits) > limit
@@ -383,12 +378,21 @@ def search_in_vault(
             )
         raise qmd_error
 
-    if fresh_hits and len(hits) >= limit:
-        keep_qmd = max(0, limit - len(fresh_hits))
-        combined = hits[:keep_qmd] + fresh_hits
-    else:
-        combined = hits + fresh_hits
-    limited = len(hits) + len(fresh_hits) > limit
+    combined = list(hits)
+    first_page = min(FIND_LIMIT, limit)
+    # Reserve room for both dates, with today first when space is limited.
+    for index, fresh in enumerate(fresh_hits):
+        existing = next(
+            (i for i, hit in enumerate(combined) if hit.rel_path == fresh.rel_path),
+            None,
+        )
+        if existing is not None:
+            combined.pop(existing)
+        position = max(0, first_page - len(fresh_hits)) + index
+        if existing is not None and first_page >= len(fresh_hits):
+            position = min(position, existing)
+        combined.insert(position, fresh)
+    limited = len(combined) > limit
     return FindSearchResult(tuple(combined[:limit]), min(len(combined), limit), limited)
 
 

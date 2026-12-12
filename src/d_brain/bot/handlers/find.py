@@ -1,7 +1,7 @@
 """Handler for /find - keyword search over vault notes (G6).
 
 No model is called: the search is ``qmd search`` (BM25) and the answer lists
-up to five hits with a path, a snippet and a button that sends the file.
+pages of five hits with a path, a snippet and a button that sends the file.
 Modeled on ``bot/handlers/why.py`` (wait state, text-only input).
 """
 
@@ -9,8 +9,10 @@ import asyncio
 import hashlib
 import logging
 import re
+import secrets
 from contextlib import suppress
 from pathlib import Path
+from typing import cast
 
 from aiogram import Bot, F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
@@ -24,8 +26,14 @@ from aiogram.types import (
     Message,
 )
 
-from d_brain.bot.replies import answer_callback_once, answer_text
-from d_brain.bot.states import FindCommandState, wait_expired, wait_started_at
+from d_brain.bot.replies import answer_callback_once, answer_text, edit_text
+from d_brain.bot.states import (
+    FindCommandState,
+    wait_cancel_button,
+    wait_deadline,
+    wait_expired,
+    wait_started_at,
+)
 from d_brain.bot.voice_input import pick_voice_media
 from d_brain.config import get_settings
 from d_brain.services.file_browser import TELEGRAM_MAX_DOCUMENT_BYTES
@@ -48,13 +56,17 @@ _TITLE_MARKUP_RE = re.compile(r"[*_\[\]()~|#!]")
 
 async def start_find_flow(message: Message, state: FSMContext) -> None:
     """Prompt the user for the next /find query."""
-    await state.update_data(find_entered_at=wait_started_at())
+    entered_at = wait_started_at()
+    token, keyboard = wait_cancel_button()
+    await state.update_data(find_entered_at=entered_at, wait_cancel_token=token)
     await state.set_state(FindCommandState.waiting_for_input)
     await answer_text(
         message,
         "🔍 **Что искать в заметках?**\n\n"
         "Отправь текстом или голосом слова для поиска.\n"
+        f"Жду до {wait_deadline(entered_at)} по твоему времени.\n"
         "Повтори `/find` или отправь `-`, чтобы отменить.",
+        reply_markup=keyboard,
     )
 
 
@@ -147,9 +159,12 @@ def _safe_text(value: str) -> str:
     return " ".join(cleaned.split())
 
 
-def build_find_text(query: str, hits: list[FindHit]) -> str:
-    lines = [f"🔍 **Нашёл по запросу** `{_safe_text(query)}`: {len(hits)}"]
-    for number, hit in enumerate(hits, start=1):
+def build_find_text(
+    query: str, hits: list[FindHit], *, offset: int = 0, total: int | None = None
+) -> str:
+    count = len(hits) if total is None else total
+    lines = [f"🔍 **Нашёл по запросу** `{_safe_text(query)}`: {count}"]
+    for number, hit in enumerate(hits, start=offset + 1):
         title = " ".join(_TITLE_MARKUP_RE.sub("", _safe_text(hit.title)).split())
         lines.append("")
         lines.append(f"**{number}. {title or 'Без названия'}**")
@@ -160,19 +175,29 @@ def build_find_text(query: str, hits: list[FindHit]) -> str:
     return "\n".join(lines)
 
 
-def build_find_keyboard(count: int, token: str) -> InlineKeyboardMarkup:
-    """One numbered button per hit; numbers match the list in the text."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=f"📄 {index + 1}",
-                    callback_data=f"find:open:{token}:{index}",
-                )
-                for index in range(count)
-            ]
-        ]
-    )
+def build_find_keyboard(
+    count: int, token: str, *, page: int = 0, total: int | None = None
+) -> InlineKeyboardMarkup:
+    """Build file buttons and navigation for one page."""
+    offset = page * 5
+    rows = [[
+        InlineKeyboardButton(
+            text=f"📄 {index + 1}", callback_data=f"find:open:{token}:{index}"
+        )
+        for index in range(offset, offset + count)
+    ]]
+    navigation = []
+    if page:
+        navigation.append(InlineKeyboardButton(
+            text="← Назад", callback_data=f"find:page:{token}:{page - 1}"
+        ))
+    if total is not None and offset + count < total:
+        navigation.append(InlineKeyboardButton(
+            text="Вперёд →", callback_data=f"find:page:{token}:{page + 1}"
+        ))
+    if navigation:
+        rows.append(navigation)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def process_find_request(
@@ -193,7 +218,7 @@ async def process_find_request(
     vault_path = Path(get_settings().vault_path)
     try:
         # qmd runs as a blocking subprocess; keep the event loop free.
-        result = await asyncio.to_thread(search_in_vault, vault_path, query)
+        result = await asyncio.to_thread(search_in_vault, vault_path, query, limit=50)
         hits = list(result.hits)
     except FindUnavailable as error:
         logger.warning("/find unavailable for %r: %s", query, error)
@@ -206,21 +231,64 @@ async def process_find_request(
         return
 
     if not hits:
+        await state.update_data(find_results=[], find_token=secrets.token_hex(4))
         await answer_text(
             message, f"🤷 По запросу «{_safe_text(query)}» ничего не нашёл."
         )
         return
 
     rel_paths = [hit.rel_path for hit in hits]
-    token = _results_token(rel_paths)
-    await state.update_data(find_results=rel_paths, find_token=token)
+    token = _results_token([*rel_paths, secrets.token_hex(8)])
+    await state.update_data(
+        find_results=rel_paths, find_token=token, find_query=query,
+        find_hits=[
+            {"rel_path": h.rel_path, "title": h.title, "snippet": h.snippet}
+            for h in hits
+        ],
+        find_partial=result.partial, find_limited=result.limited,
+    )
     await answer_text(
         message,
-        build_find_text(query, hits)
+        build_find_text(query, hits[:5], total=len(hits))
         + ("\n\nПоиск доступен только за сегодня и вчера." if result.partial else "")
-        + ("\nПоказаны первые 5 совпадений." if result.limited else ""),
-        reply_markup=build_find_keyboard(len(hits), token),
+        + ("\nПоказаны не все совпадения." if result.limited else ""),
+        reply_markup=build_find_keyboard(min(len(hits), 5), token, total=len(hits)),
     )
+
+
+@router.callback_query(F.data.startswith("find:page:"))
+async def handle_find_page(query: CallbackQuery, state: FSMContext) -> None:
+    """Show another page from the same search."""
+    parts = (query.data or "").split(":", 3)
+    data = await state.get_data()
+    try:
+        token, page = parts[2], int(parts[3])
+        raw_hits = data["find_hits"]
+        if token != data.get("find_token") or page < 0 or page * 5 >= len(raw_hits):
+            raise ValueError
+        hits = [FindHit(**item) for item in raw_hits[page * 5 : page * 5 + 5]]
+    except (IndexError, KeyError, TypeError, ValueError):
+        await answer_callback_once(
+            query, "Список устарел, повтори /find.", show_alert=True
+        )
+        return
+    if query.message is None:
+        await answer_callback_once(query)
+        return
+    text = build_find_text(
+        data["find_query"], hits, offset=page * 5, total=len(raw_hits)
+    )
+    if data.get("find_partial"):
+        text += "\n\nПоиск доступен только за сегодня и вчера."
+    if data.get("find_limited"):
+        text += "\nПоказаны не все совпадения."
+    await edit_text(
+        cast(Message, query.message), text,
+        reply_markup=build_find_keyboard(
+            len(hits), token, page=page, total=len(raw_hits)
+        ),
+    )
+    await answer_callback_once(query)
 
 
 @router.callback_query(F.data.startswith("find:open:"))

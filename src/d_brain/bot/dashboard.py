@@ -480,7 +480,7 @@ def _today_reminder_lines(vault_path: Path | str) -> list[str]:
     try:
         pending = list_pending_reminders(vault_path)
     except OSError:
-        return []
+        return ["Сведения недоступны."]
     today = owner_today()
     due_today = [
         (to_owner(record.due_at), record.id, record.text)
@@ -497,31 +497,46 @@ def _today_reminder_lines(vault_path: Path | str) -> list[str]:
     return lines
 
 
-def build_home_text(vault_path: Path | str, user_id: int) -> str:
+def build_home_text(
+    vault_path: Path | str, user_id: int, chat_id: int | None = None
+) -> str:
     """Build the dashboard home summary."""
-    stats = _collect_usage_stats(vault_path, user_id)
-
-    if stats["today_total"] == 0:
-        today_line = "Сегодня записей пока нет."
-    else:
-        compact = " · ".join(
-            f"{emoji} {stats['today_counts'][entry_type]}"
-            for entry_type, emoji, _label in TYPE_META
-            if stats["today_counts"][entry_type] > 0
+    today = owner_today().isoformat()
+    daily_path = Path(vault_path) / "daily" / f"{today}.md"
+    try:
+        try:
+            entries = parse_daily_entry_statuses(daily_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            entries = []
+        entries = [entry for entry in entries if entry.entry_type != "d-brain"]
+        processed = sum(
+            ENTRY_STATUS_ALREADY_PROCESSED in entry.statuses for entry in entries
         )
-        summary = f" ({compact})" if compact else ""
-        today_line = f"Сегодня: **{stats['today_total']}**{summary}"
-
+        today_line = f"Сегодня записей: **{len(entries)}**, обработано: **{processed}**"
+    except OSError:
+        today_line = "Записи за сегодня недоступны."
+    goal = read_weekly_one_big_thing(vault_path)
+    if goal and len(goal) > 300:
+        goal = goal[:300].rstrip() + "… (полностью: Ещё → Цель недели)"
     parts = [
-        "**d-brain**",
-        "",
-        "Сохраняй мысли голосом или текстом — просто отправь сообщение.",
-        "",
-        today_line,
+        "**d-brain**", "", f"**Главная цель недели:** {goal or 'не задана'}",
+        "", today_line,
     ]
+    try:
+        pending = _pending_daily_count(Path(vault_path), today)
+        parts.append(f"Не обработано за прошлые дни: **{pending}**")
+    except OSError:
+        parts.append("Записи за прошлые дни недоступны.")
     reminders = _today_reminder_lines(vault_path)
     if reminders:
         parts.extend(["", "**Напоминания сегодня:**", *reminders])
+    session = _SESSIONS.get(chat_id or user_id)
+    if session and session.task_items:
+        count = sum(not task.completed for task in session.task_items)
+        parts.extend([
+            "", f"Задачи: **{count}** (последний загруженный список, "
+            "включая просроченные)",
+        ])
     parts.extend(["", "Выбери, что сделать."])
     return "\n".join(parts)
 
@@ -606,10 +621,9 @@ def build_home_keyboard() -> InlineKeyboardMarkup:
     """Build the main inline dashboard keyboard."""
     return _keyboard(
         [
-            [("✨ Задать вопрос или поручение", "menu:do")],
-            [("☑ Дела на сегодня", "menu:tasks")],
-            [("📋 Сводки", "menu:summaries"), ("🗂 Требуют решения", "menu:queue")],
-            [("📁 Мои файлы", "menu:files"), ("⚙️ Разобрать записи", "menu:processing")],
+            [("✨ Поручение", "menu:do"), ("🔎 Поиск", "menu:find")],
+            [("📖 Дневник", "menu:today"), ("⏰ Напоминания", "menu:reminders")],
+            [("📋 Итоги дня", "menu:summaries"), ("☑ Дела на сегодня", "menu:tasks")],
             [("⋯ Ещё", "menu:more")],
             [("Закрыть меню", "menu:close")],
         ]
@@ -652,6 +666,8 @@ def build_section_keyboard(section: DashboardScreen) -> InlineKeyboardMarkup:
             [("⚙️ Обработать и сохранить", "menu:processfull")],
         ],
         "more": [
+            [("🗂 Требуют решения", "menu:queue")],
+            [("📁 Мои файлы", "menu:files"), ("⚙️ Разобрать записи", "menu:processing")],
             [("🎯 Цель недели", "menu:goal")],
             [("🧠 Выученные уроки", "menu:learnings")],
             [("📊 Статистика", "menu:stats")],
@@ -1190,11 +1206,14 @@ async def render_home(
     """Render the dashboard home screen."""
     session = get_dashboard_session(chat_id, vault_path=vault_path)
     session.current_screen = "home"
+    home_text = await asyncio.to_thread(
+        build_home_text, vault_path, user_id or chat_id, chat_id
+    )
     await render_dashboard(
         bot,
         chat_id=chat_id,
         session=session,
-        text=build_home_text(vault_path, user_id or chat_id),
+        text=home_text,
         keyboard=build_home_keyboard(),
         preferred_message_id=preferred_message_id,
         notice=notice,
@@ -1697,12 +1716,12 @@ def _is_goal_placeholder(text: str) -> bool:
 def read_weekly_one_big_thing(vault_path: Path | str) -> str | None:
     """Read the current ONE Big Thing from ``goals/3-weekly.md``."""
     weekly_path = Path(vault_path) / "goals" / "3-weekly.md"
-    if not weekly_path.exists():
-        return None
     try:
         content = weekly_path.read_text(encoding="utf-8")
-    except OSError:
+    except FileNotFoundError:
         return None
+    except (OSError, UnicodeError):
+        return "сведения недоступны"
     heading_match = _ONE_BIG_THING_HEADING_RE.search(content)
     if heading_match is None:
         return None
@@ -1758,6 +1777,8 @@ def update_weekly_one_big_thing(
                     f"{content.rstrip()}{suffix}## ONE Big Thing\n\n{quote_block}\n"
                 )
             else:
+                if heading_match.group().strip().casefold() == "## главное":
+                    quote_block = f"> **Если я выполню только одно, то:**\n> {cleaned}"
                 rest = content[heading_match.end() :]
                 next_heading = _NEXT_HEADING_RE.search(rest)
                 section = rest[: next_heading.start()] if next_heading else rest

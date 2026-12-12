@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -10,7 +11,7 @@ from aiogram import Bot, F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, Message
 
 from d_brain.bot.conversations import reply_context, save_answer
 from d_brain.bot.dashboard import render_home, render_input
@@ -25,6 +26,7 @@ from d_brain.bot.replies import answer_files, answer_rich_text, answer_text, edi
 from d_brain.bot.states import (
     DoCommandState,
     do_wait_expired,
+    wait_cancel_button,
     wait_deadline,
     wait_started_at,
 )
@@ -84,7 +86,8 @@ async def start_do_flow(
 ) -> None:
     """Prompt the user for the next /do input."""
     entered_at = wait_started_at()
-    await state.update_data(do_entered_at=entered_at)
+    token, keyboard = wait_cancel_button()
+    await state.update_data(do_entered_at=entered_at, wait_cancel_token=token)
     await state.set_state(DoCommandState.waiting_for_input)
     if menu_message_id is not None:
         await state.update_data(menu_message_id=menu_message_id)
@@ -106,7 +109,9 @@ async def start_do_flow(
         "🎯 **Что сделать?**\n\n"
         "Отправь голосовое или текстовое сообщение с запросом "
         "или фото/файл с подписью.\n"
-        "Повтори `/do` или отправь `-`, чтобы отменить."
+        f"Жду до {wait_deadline(entered_at)} по твоему времени.\n"
+        "Повтори `/do` или отправь `-`, чтобы отменить.",
+        reply_markup=keyboard,
     )
 
 
@@ -116,6 +121,13 @@ async def cmd_do(message: Message, command: CommandObject, state: FSMContext) ->
     user_id = message.from_user.id if message.from_user else 0
     current_state = await state.get_state()
     data = await state.get_data()
+
+    if getattr(message, "photo", None) or getattr(message, "document", None):
+        await state.clear()
+        await _process_media_request(
+            message, cast(Bot, message.bot), command.args or ""
+        )
+        return
 
     if (
         not command.args
@@ -214,22 +226,9 @@ async def handle_do_input(message: Message, bot: Bot, state: FSMContext) -> None
             return
 
     elif message.photo or message.document:
-        # A forwarded file's caption is someone else's words, not the owner's
-        # request (the same rule as document captions outside /do).
         caption = "" if message.forward_origin else (message.caption or "").strip()
-        if message.photo and message.media_group_id:
-            await save_album_for_request(
-                message, bot, partial(_run_album_request, message)
-            )
-        elif message.photo:
-            await _process_photo_request(message, bot, caption or _PHOTO_REQUEST)
-        else:
-            # Imported here: document.py imports process_request from this module.
-            from d_brain.bot.handlers.document import receive_document
-
-            await receive_document(
-                message, bot, request=caption or _DOCUMENT_REQUEST
-            )
+        caption = re.sub(r"^/do(?:@[A-Za-z0-9_]+)?(?:\s+|$)", "", caption).strip()
+        await _process_media_request(message, bot, caption)
         return
 
     else:
@@ -240,6 +239,36 @@ async def handle_do_input(message: Message, bot: Bot, state: FSMContext) -> None
 
     user_id = message.from_user.id if message.from_user else 0
     await process_request(message, prompt, user_id)
+
+
+async def _process_media_request(message: Message, bot: Bot, request: str) -> None:
+    if message.photo and message.media_group_id:
+        await save_album_for_request(message, bot, partial(_run_album_request, message))
+    elif message.photo:
+        await _process_photo_request(message, bot, request or _PHOTO_REQUEST)
+    else:
+        from d_brain.bot.handlers.document import receive_document
+
+        await receive_document(message, bot, request=request or _DOCUMENT_REQUEST)
+
+
+@router.callback_query(F.data.startswith("wait:cancel:"))
+async def cancel_wait(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    if (
+        await state.get_state() not in {
+            DoCommandState.waiting_for_input.state,
+            "FindCommandState:waiting_for_input",
+            "WhyCommandState:waiting_for_input",
+            "BriefCommandState:waiting_for_query",
+        }
+        or data.get("wait_cancel_token")
+        != (callback.data or "").removeprefix("wait:cancel:")
+    ):
+        await callback.answer("Кнопка устарела")
+        return
+    await state.clear()
+    await callback.answer("Ожидание отменено")
 
 
 async def _process_photo_request(message: Message, bot: Bot, request: str) -> None:
@@ -268,6 +297,10 @@ async def _run_album_request(message: Message, entries: list[PhotoEntry]) -> Non
     captions = [(entry.raw_caption or "").strip() for entry in entries]
     if any(entry.forwarded for entry in entries):
         captions = []
+    captions = [
+        re.sub(r"^/do(?:@[A-Za-z0-9_]+)?(?:\s+|$)", "", text).strip()
+        for text in captions
+    ]
     request = next((text for text in captions if text), _ALBUM_REQUEST)
     vault_path = get_settings().vault_path
     images = "\n".join(f"- {vault_path / entry.relative_path}" for entry in entries)

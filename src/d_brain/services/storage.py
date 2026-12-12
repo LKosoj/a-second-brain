@@ -762,7 +762,9 @@ class VaultStorage:
         )
         return "replaced"
 
-    def last_undoable_entry(self, day: date) -> DailyEntrySummary | None:
+    def last_undoable_entry(
+        self, day: date, *, source_ref: str | None = None, digest: str | None = None
+    ) -> DailyEntrySummary | None:
         """The newest entry saved from Telegram that day, for /undo.
 
         Entries without a Telegram ref (PLAUD, the managed [d-brain] block)
@@ -780,6 +782,10 @@ class VaultStorage:
             if ref_match is None:
                 continue
             body = content[block.heading_end : block.end]
+            if source_ref is not None and ref_match.group(1) != source_ref:
+                continue
+            if digest is not None and entry_block_digest(body) != digest:
+                continue
             preview = " ".join(content[ref_match.end() : block.end].split())
             if len(preview) > _PREVIEW_LIMIT:
                 preview = preview[: _PREVIEW_LIMIT - 1] + "…"
@@ -792,11 +798,11 @@ class VaultStorage:
             )
         return None
 
-    def entry_ref_by_digest(self, day: date, digest: str) -> str | None:
-        """Telegram ref of the entry with this body fingerprint, if still there."""
+    def entry_refs_by_digest(self, day: date, digest: str) -> list[str]:
+        """Telegram refs in the entry with this body fingerprint, if still there."""
         file_path = self.get_daily_file(day)
         if not file_path.exists():
-            return None
+            return []
         with self._daily_lock(day):
             content = file_path.read_bytes().decode("utf-8")
         for block in self._entry_blocks(content):
@@ -804,10 +810,10 @@ class VaultStorage:
                 continue
             if entry_block_digest(content[block.heading_end : block.end]) != digest:
                 continue
-            ref_match = _TELEGRAM_REF_RE.search(content, block.heading_end, block.end)
-            if ref_match is not None:
-                return ref_match.group(1)
-        return None
+            return [match.group(1) for match in _TELEGRAM_REF_RE.finditer(
+                content, block.heading_end, block.end
+            )]
+        return []
 
     def delete_daily_entry(self, day: date, digest: str) -> str:
         """Remove the Telegram entry whose body fingerprint is ``digest``.

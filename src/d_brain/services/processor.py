@@ -4928,6 +4928,7 @@ vault answer artifacts, such as matplotlib charts, is allowed.
             }
             for issue in new_issues
         ]
+        retry_before = self._load_pending_todoist_tasks()
         created_tasks = self._create_todoist_tasks(
             task_candidates,
             source_context=(
@@ -4942,6 +4943,7 @@ vault answer artifacts, such as matplotlib charts, is allowed.
             "task_candidates": [task["content"] for task in task_candidates],
             "tasks_created": created_tasks,
             "tasks_unconfirmed": list(self._todoist_unconfirmed),
+            "retried_pending": retry_before,
             **({"fallback": True} if fallback_payload is not None else {}),
         }
 
@@ -5054,7 +5056,9 @@ vault answer artifacts, such as matplotlib charts, is allowed.
                         previous_result = self.process_daily(
                             previous_day, mode=SCHEDULED_MODE
                         )
-                    result = self._run_scheduled_cycle_locked(day)
+                    result = self._run_scheduled_cycle_locked(
+                        day, previous_daily=previous_result
+                    )
                     if previous_result is not None:
                         result["previous_daily"] = previous_result
                         if "error" in previous_result:
@@ -5126,7 +5130,43 @@ vault answer artifacts, such as matplotlib charts, is allowed.
         if newly_disabled:
             reports.append(self._disabled_step_transition_report(name))
 
-    def _run_scheduled_cycle_locked(self, day: date | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _settle_retries(daily: dict[str, Any], delivery: dict[str, Any]) -> None:
+        """Credit a later delivery to the day that queued the task."""
+        data = daily.get("execute_data") or {}
+        pending = data.get("tasks_pending")
+        if not pending:
+            return
+        retried = {task_identity(task) for task in delivery.get("retried_pending", [])}
+        deferred = data.get("deferred_task_entries", [])
+        # Unconfirmed items retain their original date and project. Resolve
+        # these first, as the confirmed items have only a title and an id.
+        for key in ("tasks_unconfirmed", "tasks_created"):
+            delivered = delivery.get(key, [])
+            for item in delivered.copy():
+                for task in pending:
+                    if task_identity(task) not in retried:
+                        continue
+                    content = " ".join(task["content"].split()).casefold()
+                    if key == "tasks_unconfirmed":
+                        if task_identity(task) != task_identity(item):
+                            continue
+                    elif content != " ".join(item["content"].split()).casefold():
+                        continue
+                    pending.remove(task)
+                    delivered.remove(item)
+                    data.setdefault(key, []).append(item)
+                    if content in deferred:
+                        deferred.remove(content)
+                        counts = data["entry_counts"]
+                        counts["deferred"] -= 1
+                        counts["processed"] += 1
+                        daily["processed_entries"] = counts["processed"]
+                    break
+
+    def _run_scheduled_cycle_locked(
+        self, day: date | None = None, *, previous_daily: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Run scheduled processing while the full-cycle lock is held."""
         cycle_started = time.time()
         today = day or owner_today()
@@ -5142,12 +5182,39 @@ vault answer artifacts, such as matplotlib charts, is allowed.
         # so the previous cycle's leftovers would leak into this report.
         self._todoist_unconfirmed = []
         try:
-            self._retry_pending_todoist_tasks()
+            queued = self._load_pending_todoist_tasks() if previous_daily else []
+            created = self._retry_pending_todoist_tasks()
+            if previous_daily:
+                self._settle_retries(
+                    previous_daily,
+                    {
+                        "retried_pending": queued,
+                        "tasks_created": created,
+                        "tasks_unconfirmed": self._todoist_unconfirmed,
+                    },
+                )
             self._carried_unconfirmed_tasks = list(self._todoist_unconfirmed)
         except Exception:
             logger.warning("Todoist pending-task retry failed", exc_info=True)
         try:
+            queued = self._load_pending_todoist_tasks() if previous_daily else []
             daily_result = self.process_daily(today, mode=SCHEDULED_MODE)
+            if previous_daily and queued:
+                # An independently created task can have the same title as a
+                # pending one. Only a completed retry removes it from the queue.
+                remaining = {
+                    task_identity(task) for task in self._load_pending_todoist_tasks()
+                }
+                delivered = [
+                    task for task in queued if task_identity(task) not in remaining
+                ]
+                self._settle_retries(
+                    previous_daily,
+                    {
+                        **daily_result.get("execute_data", {}),
+                        "retried_pending": delivered,
+                    },
+                )
         finally:
             # An empty or failed day never reaches the capture reconciliation
             # that reports these, so the cycle result carries the rest.
@@ -5258,6 +5325,11 @@ vault answer artifacts, such as matplotlib charts, is allowed.
                 cycle_started_at=cycle_started,
             )
         )
+
+        for audit in audits:
+            if previous_daily:
+                self._settle_retries(previous_daily, audit)
+            self._settle_retries(daily_result, audit)
 
         combined_report = self._combine_reports(*reports)
         task_candidates = [

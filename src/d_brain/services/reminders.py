@@ -53,11 +53,12 @@ _LEADING_FILLER_RE = re.compile(
     r"^(?:[,:]\s*|пожалуйста,?\s*|мне\b,?\s*)*", re.IGNORECASE
 )
 
-_RELATIVE_RE = re.compile(r"^через\s+(\d+)\s+(\S+)\s*", re.IGNORECASE)
+_RELATIVE_RE = re.compile(r"^через\s+(\d+)\s+(\w+)[,;:]?\s*", re.IGNORECASE)
 
 _DAY_OFFSETS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
 _DAY_WORD_RE = re.compile(
-    r"^(сегодня|завтра|послезавтра)\b\s*(?:в\s+(\d{1,2})(?::(\d{2}))?)?\s*",
+    r"^(сегодня|завтра|послезавтра)\b\s*"
+    r"(?:в\s+(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*в\s+\d)\s*",
     re.IGNORECASE,
 )
 
@@ -76,7 +77,8 @@ _MONTHS = {
     "декабря": 12,
 }
 _DATE_RE = re.compile(
-    r"^(\d{1,2})\s+(" + "|".join(_MONTHS) + r")\b\s*(?:в\s+(\d{1,2})(?::(\d{2}))?)?\s*",
+    r"^(\d{1,2})\s+(" + "|".join(_MONTHS) + r")\b\s*"
+    r"(?:в\s+(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*в\s+\d)\s*",
     re.IGNORECASE,
 )
 
@@ -90,11 +92,12 @@ _WEEKDAYS = {
     "воскресенье": 6,
 }
 _WEEKDAY_RE = re.compile(
-    r"^во?\s+(" + "|".join(_WEEKDAYS) + r")\b\s*(?:в\s+(\d{1,2})(?::(\d{2}))?)?\s*",
+    r"^во?\s+(" + "|".join(_WEEKDAYS) + r")\b\s*"
+    r"(?:в\s+(\d{1,2})(?:[:.](\d{2}))?(?![\w:.]))?(?!\s*в\s+\d)\s*",
     re.IGNORECASE,
 )
 
-_CLOCK_RE = re.compile(r"^в\s+(\d{1,2})(?::(\d{2}))?\b\s*", re.IGNORECASE)
+_CLOCK_RE = re.compile(r"^в\s+(\d{1,2})(?:[:.](\d{2}))?(?![\w:.])\b\s*", re.IGNORECASE)
 
 _DEFAULT_HOUR = 9
 
@@ -172,11 +175,11 @@ def _parse_relative(
 ) -> Reminder | None:
     amount = int(match.group(1))
     unit_word = match.group(2).lower()
-    if unit_word.startswith("минут"):
+    if unit_word in {"минута", "минуту", "минуты", "минут"}:
         delta = timedelta(minutes=amount)
-    elif unit_word.startswith("час"):
+    elif unit_word in {"час", "часа", "часов"}:
         delta = timedelta(hours=amount)
-    elif unit_word.startswith("д"):
+    elif unit_word in {"день", "дня", "дней"}:
         delta = timedelta(days=amount)
     else:
         return None
@@ -209,13 +212,14 @@ def _parse_date(remainder: str, match: re.Match[str], now: datetime) -> Reminder
     day = int(match.group(1))
     month = _MONTHS[match.group(2).lower()]
     hour, minute = _clock(match.group(3), match.group(4))
-    try:
-        due_at = datetime(now.year, month, day, hour, minute, tzinfo=now.tzinfo)
-    except ValueError:
-        return None
-    if due_at <= now:
-        due_at = due_at.replace(year=now.year + 1)
-    return Reminder(due_at=due_at, text=remainder[match.end() :].strip())
+    for year in range(now.year, now.year + 9):
+        try:
+            due_at = datetime(year, month, day, hour, minute, tzinfo=now.tzinfo)
+        except ValueError:
+            continue
+        if due_at > now:
+            return Reminder(due_at=due_at, text=remainder[match.end() :].strip())
+    return None
 
 
 def _parse_weekday(
@@ -459,6 +463,34 @@ def postpone_reminder(
             if record.sent_at is not None:
                 return None
             record.due_at = postponed_due_at(record.due_at, now)
+            _write_all(path, records)
+            return record
+    return None
+
+
+def change_reminder(
+    vault_path: Path | str,
+    reminder_id: str,
+    chat_id: int,
+    expected_due_at: datetime,
+    due_at: datetime | None,
+) -> ReminderRecord | None:
+    """Change or cancel only the still-current pending reminder."""
+    path = _reminders_path(vault_path)
+    with _reminders_lock(path):
+        records = _read_all(path)
+        for record in records:
+            if (
+                record.id != reminder_id
+                or record.chat_id != chat_id
+                or record.sent_at is not None
+                or record.due_at != expected_due_at
+            ):
+                continue
+            if due_at is None:
+                records.remove(record)
+            else:
+                record.due_at = due_at
             _write_all(path, records)
             return record
     return None

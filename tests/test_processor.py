@@ -3279,7 +3279,9 @@ def test_scheduled_catchup_checks_actual_previous_day_statuses(
             seen.append((target, processor._restricted_mode)) or {}
         ),
     )
-    monkeypatch.setattr(processor, "_run_scheduled_cycle_locked", lambda target: {})
+    monkeypatch.setattr(
+        processor, "_run_scheduled_cycle_locked", lambda target, **kwargs: {}
+    )
     processor.run_scheduled_cycle(day, catch_up=True)
     assert seen == [(previous, True)]
     daily.write_text(

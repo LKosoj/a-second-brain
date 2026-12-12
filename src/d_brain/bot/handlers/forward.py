@@ -129,27 +129,34 @@ async def handle_forward(message: Message) -> None:
             refresh_qmd=False,
         )
 
-        # Log to session
-        session = SessionStore(settings.vault_path)
-        session.append(
-            message.from_user.id,
-            "forward",
-            text=content,
-            youtube_urls=[item.url for item in result.transcripts],
-            source=source_name,
-            msg_id=message.message_id,
-            source_ref=source.ref,
-            source_url=source.url,
-        )
+        try:
+            # Log to session
+            session = SessionStore(settings.vault_path)
+            session.append(
+                message.from_user.id,
+                "forward",
+                text=content,
+                youtube_urls=[item.url for item in result.transcripts],
+                source=source_name,
+                msg_id=message.message_id,
+                source_ref=source.ref,
+                source_url=source.url,
+            )
+
+        except Exception:
+            logger.exception("Failed to log forward to session")
 
         reply = f"✓ Сохранено (от {source_name})"
-        link_summary_message = format_link_summary_message(
-            result.summaries,
-            language=settings.content_language,
-            youtube_urls={item.url for item in result.youtube_summaries},
-        )
-        if link_summary_message:
-            reply += "\n\n" + link_summary_message
+        try:
+            link_summary_message = format_link_summary_message(
+                result.summaries,
+                language=settings.content_language,
+                youtube_urls={item.url for item in result.youtube_summaries},
+            )
+            if link_summary_message:
+                reply += "\n\n" + link_summary_message
+        except Exception:
+            logger.exception("Failed to format capture link summary")
 
         # Guarded separately from the handler above it (code review): the
         # daily entry and the link summaries are already on disk, so a
@@ -159,9 +166,12 @@ async def handle_forward(message: Message) -> None:
             await answer_text(message, reply, parse_mode=None)
         except Exception:
             logger.exception("Failed to deliver forward confirmation")
-        _track_background_task(
-            asyncio.create_task(_refresh_qmd_in_background(settings.vault_path))
-        )
+        try:
+            _track_background_task(
+                asyncio.create_task(_refresh_qmd_in_background(settings.vault_path))
+            )
+        except Exception:
+            logger.exception("Failed to schedule forward index refresh")
         logger.info("Forwarded message saved from: %s", source_name)
 
     except Exception:

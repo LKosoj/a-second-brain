@@ -150,7 +150,7 @@ and which paths are runtime infrastructure.
 |---|---|
 | `/do` | Run a free-form request against the vault and optional Todoist access |
 | `/why` | Explain why a compiled page states a claim, with its sources |
-| `/find` | Search notes by keywords (no model call, up to 5 results, file buttons) |
+| `/find` | Search notes by keywords (no model call, 5 results per page, file buttons) |
 | `/undo` | Remove the last entry of today after confirmation |
 | `/reminders` | Show pending reminders |
 | `/help` | Show the command list (`/start` shows the same text) |

@@ -876,3 +876,70 @@ async def test_handle_edited_after_undo_does_not_resurrect_entry(
     assert storage.get_daily_file(today).read_bytes() == after_undo
     assert "снова" not in storage.read_daily(today)
     assert "/undo" in _sent(replies)
+
+async def test_album_undo_blocks_edits_of_every_photo(
+    storage: VaultStorage, vault: Path, replies: AsyncMock
+) -> None:
+    now = datetime.now().astimezone()
+    day = now.date()
+    storage.append_to_daily(
+        '### Фото 1\n> Идентификатор источника: `telegram:1:91`\n\n![[a.jpg]]\n\n'
+        '### Фото 2\n> Идентификатор источника: `telegram:1:92`\n\n![[b.jpg]]',
+        now, '[photo]',
+    )
+    for msg_id in (91, 92):
+        _log(vault, 'photo', msg_id, day=day, caption='')
+    summary = storage.last_undoable_entry(day)
+    assert summary is not None
+    await edit_handler.cb_undo(_callback(f'undo:y:{day:%Y%m%d}:{summary.digest}'))
+    for msg_id in (91, 92):
+        await edit_handler.handle_edited(_edited(msg_id, caption='новая', sent=now))
+    assert 'новая' not in storage.read_daily(day)
+    assert SessionStore(vault).was_undone(OWNER, 'telegram:1:91', day)
+    assert SessionStore(vault).was_undone(OWNER, 'telegram:1:92', day)
+
+
+async def test_capture_undo_offers_original_entry_after_another_message(
+    storage: VaultStorage, replies: AsyncMock
+) -> None:
+    day = TODAY.date()
+    _save(storage, 'первая', 9, 1, day=day)
+    summary = storage.last_undoable_entry(day, source_ref='telegram:1:1')
+    assert summary is not None
+    _save(storage, 'вторая', 10, 2, day=day)
+    callback = _callback(f'undo:o:{day:%Y%m%d}:{summary.digest}')
+    await edit_handler.cb_undo(callback)
+    buttons = _buttons(replies)
+    assert buttons[0].callback_data == f'undo:y:{day:%Y%m%d}:{summary.digest}'
+    await edit_handler.cb_undo(_callback(buttons[0].callback_data))
+    assert 'первая' not in storage.read_daily(day)
+    assert 'вторая' in storage.read_daily(day)
+
+async def test_failed_undo_session_log_keeps_entry(
+    storage: VaultStorage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    day = TODAY.date()
+    _save(storage, 'альбом', 9, 1, day=day)
+    summary = storage.last_undoable_entry(day)
+    assert summary is not None
+    monkeypatch.setattr(SessionStore, 'append', lambda *args, **kwargs: 1 / 0)
+    callback = _callback(f'undo:y:{day:%Y%m%d}:{summary.digest}')
+    await edit_handler.cb_undo(callback)
+    assert 'альбом' in storage.read_daily(day)
+    assert 'Не удалось удалить' in callback.answer.await_args.args[0]
+
+async def test_undo_intent_does_not_block_edit_when_entry_still_exists(
+    storage: VaultStorage, vault: Path, replies: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now().astimezone()
+    day = now.date()
+    _save(storage, 'исходная', 9, 77, day=day)
+    _log(vault, 'text', 77, day=day, text='исходная')
+    summary = storage.last_undoable_entry(day)
+    assert summary is not None
+    monkeypatch.setattr(VaultStorage, 'delete_daily_entry', lambda *args: 'missing')
+    await edit_handler.cb_undo(_callback(f'undo:y:{day:%Y%m%d}:{summary.digest}'))
+    await edit_handler.handle_edited(_edited(77, text='исправленная', sent=now))
+    assert 'исправленная' in storage.read_daily(day)
+    assert 'обновлена' in _sent(replies)

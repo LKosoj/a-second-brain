@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from aiogram import Router
-from aiogram.types import Message
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from d_brain.bot.conversations import is_reply_to_bot, save_answer
 from d_brain.bot.formatters import format_process_report, inline_artifact_image_paths
@@ -131,14 +131,6 @@ async def handle_text(message: Message) -> None:
     # was left watching a progress indicator for work that had already died,
     # with no error and no way to tell it apart from a slow run.
     try:
-        # Constructed inside the guard, unlike ``processor`` above it (code
-        # review): ``SessionStore.__init__`` calls ``mkdir(exist_ok=True)``
-        # without ``parents=True``, so a missing vault directory raises here.
-        # Left outside, that raise escaped the guard this whole round exists
-        # to close. photo.py and document.py already build theirs inside
-        # their own guards, via _log_photo_session and the upload task.
-        session = SessionStore(settings.vault_path)
-
         intent, status_message = await _run_to_thread_with_status(
             message,
             status_message,
@@ -158,7 +150,7 @@ async def handle_text(message: Message) -> None:
                 step="Ищу ответ…",
                 args=(message.text, message.from_user.id),
             )
-            session.append(
+            SessionStore(settings.vault_path).append(
                 message.from_user.id,
                 "question",
                 text=message.text,
@@ -254,25 +246,48 @@ async def handle_text(message: Message) -> None:
             kwargs={"source": source},
         )
 
-        # Log to session
-        session.append(
-            message.from_user.id,
-            "text",
-            text=content,
-            youtube_urls=[item.url for item in result.transcripts],
-            msg_id=message.message_id,
-            source_ref=source.ref,
-            source_url=source.url,
-        )
+        try:
+            SessionStore(settings.vault_path).append(
+                message.from_user.id,
+                "text",
+                text=content,
+                youtube_urls=[item.url for item in result.transcripts],
+                msg_id=message.message_id,
+                source_ref=source.ref,
+                source_url=source.url,
+            )
+        except Exception:
+            logger.exception("Failed to log text capture to session")
 
-        reply = "✓ Сохранено"
-        link_summary_message = format_link_summary_message(
-            result.summaries,
-            language=settings.content_language,
-            youtube_urls={item.url for item in result.youtube_summaries},
-        )
-        if link_summary_message:
-            reply += "\n\n" + link_summary_message
+        keyboard = None
+        try:
+            summary = await asyncio.to_thread(
+                storage.last_undoable_entry, timestamp.date(), source_ref=source.ref
+            )
+            if summary is not None:
+                keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="Отменить",
+                        callback_data=f"undo:o:{timestamp:%Y%m%d}:{summary.digest}",
+                    ),
+                    InlineKeyboardButton(
+                        text="Открыть дневник",
+                        callback_data=f"menu:daily:{timestamp:%Y-%m-%d}",
+                    ),
+                ]])
+        except Exception:
+            logger.exception("Failed to prepare text capture actions")
+        reply = f"✓ Сохранено в {timestamp:%H:%M}"
+        try:
+            link_summary_message = format_link_summary_message(
+                result.summaries,
+                language=settings.content_language,
+                youtube_urls={item.url for item in result.youtube_summaries},
+            )
+            if link_summary_message:
+                reply += "\n\n" + link_summary_message
+        except Exception:
+            logger.exception("Failed to format capture link summary")
 
         await _safe_delete_status(status_message)
         # Guarded separately from the handler below (code review): the status
@@ -280,7 +295,9 @@ async def handle_text(message: Message) -> None:
         # unguarded failure here would be reported as a failed capture, and
         # told the owner an entry that is on disk had been lost.
         try:
-            sent = await answer_text(message, reply, parse_mode=None)
+            sent = await answer_text(
+                message, reply, parse_mode=None, reply_markup=keyboard
+            )
             save_answer(
                 message, sent, settings.vault_path, message.from_user.id, content, reply
             )
@@ -325,20 +342,26 @@ async def handle_unknown_command(message: Message) -> None:
             "[text]",
             source=source,
         )
-        SessionStore(settings.vault_path).append(
-            message.from_user.id,
-            "text",
-            text=content,
-            msg_id=message.message_id,
-            source_ref=source.ref,
-            source_url=source.url,
-            unknown_command=True,
-        )
-        await answer_text(
-            message,
-            "✓ Сохранено (команда не распознана, записано как текст)",
-            parse_mode=None,
-        )
+        try:
+            SessionStore(settings.vault_path).append(
+                message.from_user.id,
+                "text",
+                text=content,
+                msg_id=message.message_id,
+                source_ref=source.ref,
+                source_url=source.url,
+                unknown_command=True,
+            )
+        except Exception:
+            logger.exception("Failed to log unknown command to session")
+        try:
+            await answer_text(
+                message,
+                "✓ Сохранено (команда не распознана, записано как текст)",
+                parse_mode=None,
+            )
+        except Exception:
+            logger.exception("Failed to deliver unknown command confirmation")
     except Exception:
         logger.exception("Error processing unknown command")
         try:

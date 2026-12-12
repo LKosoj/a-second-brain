@@ -200,6 +200,7 @@ def create_dispatcher() -> Dispatcher:
     # Register routers - ORDER MATTERS
     dp.include_router(commands.router)
     dp.include_router(edit.router)  # /undo and edited_message; before text's catch-all
+    dp.include_router(reminders.create_wait_router())
     dp.include_router(find.router)  # /find and its wait state; before do/why/brief
     dp.include_router(menu.router)
     dp.include_router(tasks.router)

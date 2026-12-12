@@ -980,7 +980,7 @@ def test_run_daily_process_sends_scheduled_digest_with_changes(
     monkeypatch.setattr(
         run_daily_process,
         "send_telegram_text_sync",
-        lambda text, *, parse_mode=None, rich=False: sent.append(
+        lambda text, *, parse_mode=None, rich=False, **kwargs: sent.append(
             (text, parse_mode, rich)
         ),
     )
@@ -1077,7 +1077,9 @@ def test_run_daily_process_sends_scheduled_digest_when_nothing_new(
     monkeypatch.setattr(
         run_daily_process,
         "send_telegram_text_sync",
-        lambda text, *, parse_mode=None, rich=False: sent.append((text, rich)),
+        lambda text, *, parse_mode=None, rich=False, **kwargs: sent.append(
+            (text, rich)
+        ),
     )
     monkeypatch.setattr(
         sys,
@@ -1217,7 +1219,9 @@ def test_run_daily_process_sends_scheduled_error_digest(
     monkeypatch.setattr(
         run_daily_process,
         "send_telegram_text_sync",
-        lambda text, *, parse_mode=None, rich=False: sent.append((text, rich)),
+        lambda text, *, parse_mode=None, rich=False, **kwargs: sent.append(
+            (text, rich)
+        ),
     )
     monkeypatch.setattr(
         sys,

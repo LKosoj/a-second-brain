@@ -152,7 +152,9 @@ class SessionStore:
     def was_undone(self, user_id: int, source_ref: str, day: date) -> bool:
         """True if /undo removed the entry with this ref (same window as above)."""
         return any(
-            entry.get("type") == "undo" and entry.get("source_ref") == source_ref
+            entry.get("type") == "undo"
+            and (entry.get("source_ref") == source_ref
+                 or source_ref in entry.get("source_refs", []))
             for path in self._saved_files(user_id, day)
             for entry in self._read_entries(path)
         )

@@ -450,3 +450,30 @@ async def _run_do_then_why(dp: Dispatcher) -> None:
 
     # The do-state was replaced by why's own flow, not left stale.
     assert await state.get_state() == WhyCommandState.waiting_for_input.state
+
+
+async def test_do_command_in_photo_caption_is_routed_with_attachment(monkeypatch):
+    from aiogram.types import MessageEntity, PhotoSize
+
+    received = []
+
+    async def process_media(message, bot, request):
+        received.append((message.photo, request))
+
+    monkeypatch.setattr(do_handler, "_process_media_request", process_media)
+    with _isolated_dispatcher(do_handler.router) as dp:
+        bot = Bot(token="123456:FAKE-TOKEN-FOR-TESTS-ONLYX")
+        message = Message(
+            message_id=1,
+            date=datetime.now(UTC),
+            chat=Chat(id=1, type="private"),
+            from_user=User(id=1, is_bot=False, first_name="Test"),
+            photo=[
+                PhotoSize(file_id="photo", file_unique_id="photo", width=1, height=1)
+            ],
+            caption="/do опиши",
+            caption_entities=[MessageEntity(type="bot_command", offset=0, length=3)],
+        )
+        await dp.feed_update(bot, Update(update_id=1, message=message))
+    assert len(received) == 1
+    assert received[0][0] and received[0][1] == "опиши"

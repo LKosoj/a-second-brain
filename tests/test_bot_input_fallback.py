@@ -844,3 +844,107 @@ async def test_error_replies_do_not_leak_exception_text(
     assert any(
         answer.lstrip("❌ ").startswith("Не удалось") for answer in answers
     )
+
+
+async def test_unknown_command_session_failure_still_confirms_save(
+    monkeypatch, tmp_path: Path
+) -> None:
+    answers = _patch_text_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(text_handler.SessionStore, "append", _boom)
+    await text_handler.handle_unknown_command(_real_message(text="/неизвестно"))
+    assert "/неизвестно" in _daily_text(tmp_path)
+    assert len(answers) == 1 and answers[0].startswith("✓ Сохранено")
+
+
+@pytest.mark.parametrize("fail_init", [True, False])
+async def test_text_confirmation_targets_original_day_and_entry(
+    monkeypatch, tmp_path: Path, fail_init
+) -> None:
+    from d_brain.bot.handlers import edit as edit_handler
+
+    class Processor:
+        @classmethod
+        def from_settings(cls, *args, **kwargs):
+            return cls()
+
+        def classify_text_intent(self, text):
+            return {"intent": "capture"}
+
+    class Links:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def enrich_text(self, text, **kwargs):
+            return SimpleNamespace(
+                content=text, transcripts=[], summaries=[], youtube_summaries=[]
+            )
+
+    answers = []
+
+    async def answer(message, text, **kwargs):
+        answers.append((text, kwargs))
+        return SimpleNamespace(delete=AsyncMock(), text=text)
+
+    monkeypatch.setattr(text_handler, "get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr(text_handler, "CliProcessor", Processor)
+    monkeypatch.setattr(text_handler, "LinkSummaryService", Links)
+    monkeypatch.setattr(text_handler, "answer_text", answer)
+    monkeypatch.setattr(text_handler, "edit_text", answer)
+    monkeypatch.setattr(text_handler, "save_answer", lambda *args: None)
+    if fail_init:
+        monkeypatch.setattr(text_handler, "SessionStore", _boom)
+    else:
+        monkeypatch.setattr(text_handler.SessionStore, "append", _boom)
+    monkeypatch.setattr(text_handler, "format_link_summary_message", _boom)
+    first = _real_message(text="первая запись")
+    second = first.model_copy(
+        update={"message_id": first.message_id + 1, "text": "вторая"}
+    )
+    await text_handler.handle_text(first)
+    await text_handler.handle_text(second)
+    confirmations = [(text, kw) for text, kw in answers if text.startswith("✓")]
+    assert len(confirmations) == 2
+    assert "13:00" in confirmations[0][0]
+    buttons = confirmations[0][1]["reply_markup"].inline_keyboard[0]
+    assert buttons[1].callback_data == "menu:daily:2026-10-25"
+    assert buttons[0].callback_data.startswith("undo:o:20261025:")
+    second_button = confirmations[1][1]["reply_markup"].inline_keyboard[0][0]
+    assert buttons[0].callback_data != second_button.callback_data
+    monkeypatch.setattr(edit_handler, "get_settings", lambda: _settings(tmp_path))
+    callback = SimpleNamespace(
+        data=buttons[0].callback_data,
+        from_user=SimpleNamespace(id=42),
+        answer=AsyncMock(),
+        message=SimpleNamespace(),
+    )
+    monkeypatch.setattr(edit_handler, "answer_text", answer)
+    await edit_handler.cb_undo(callback)
+    assert any("Удалить запись" in text for text, _ in answers)
+
+
+async def test_forward_session_failure_still_confirms_save(
+    monkeypatch, tmp_path: Path
+) -> None:
+    class Links:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def enrich_text(self, text, **kwargs):
+            return SimpleNamespace(
+                content=text, transcripts=[], summaries=[], youtube_summaries=[]
+            )
+
+    answers = []
+
+    async def answer(message, text, **kwargs):
+        answers.append(text)
+
+    monkeypatch.setattr(forward_handler, "get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr(forward_handler, "LinkSummaryService", Links)
+    monkeypatch.setattr(forward_handler.SessionStore, "append", _boom)
+    monkeypatch.setattr(forward_handler, "format_link_summary_message", _boom)
+    monkeypatch.setattr(forward_handler, "answer_text", answer)
+    message = _real_message(text="пересланное")
+    await forward_handler.handle_forward(message)
+    assert "пересланное" in _daily_text(tmp_path)
+    assert len(answers) == 1 and answers[0].startswith("✓ Сохранено")

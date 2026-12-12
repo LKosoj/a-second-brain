@@ -108,7 +108,9 @@ def test_main_exits_nonzero_but_still_notifies_when_only_daily_failed(
     monkeypatch.setattr(
         run_daily_process,
         "send_telegram_text_sync",
-        lambda text, *, parse_mode=None, rich=False: sent.append((text, rich)),
+        lambda text, *, parse_mode=None, rich=False, **kwargs: sent.append(
+            (text, rich)
+        ),
     )
     monkeypatch.setattr(
         sys,
@@ -262,7 +264,9 @@ def test_main_notifies_with_fallback_when_takeaways_build_raises(
     monkeypatch.setattr(
         run_daily_process,
         "send_telegram_text_sync",
-        lambda text, *, parse_mode=None, rich=False: sent.append((text, rich)),
+        lambda text, *, parse_mode=None, rich=False, **kwargs: sent.append(
+            (text, rich)
+        ),
     )
 
     def raising_takeaways(settings, day, result):  # noqa: ARG001
@@ -328,7 +332,7 @@ def test_takeaways_fallback_does_not_hide_new_thoughts_section(
     monkeypatch.setattr(
         run_daily_process,
         "send_telegram_text_sync",
-        lambda text, *, parse_mode=None, rich=False: sent.append(text),
+        lambda text, *, parse_mode=None, rich=False, **kwargs: sent.append(text),
     )
 
     def raising_takeaways(settings, day, result):  # noqa: ARG001
@@ -385,7 +389,7 @@ def test_takeaways_fallback_truncates_long_exception_text(
     monkeypatch.setattr(
         run_daily_process,
         "send_telegram_text_sync",
-        lambda text, *, parse_mode=None, rich=False: sent.append(text),
+        lambda text, *, parse_mode=None, rich=False, **kwargs: sent.append(text),
     )
 
     long_reason = "x" * 500

@@ -23,6 +23,7 @@ from d_brain.bot.dashboard import render_input, render_section
 from d_brain.bot.replies import answer_rich_text, answer_text
 from d_brain.bot.states import (
     BriefCommandState,
+    wait_cancel_button,
     wait_deadline,
     wait_expired,
     wait_started_at,
@@ -63,7 +64,10 @@ async def start_brief_flow(
     if brief_type not in BRIEF_TYPES:
         raise ValueError(f"unknown brief type: {brief_type!r}")
     entered_at = wait_started_at()
-    await state.update_data(brief_type=brief_type, brief_entered_at=entered_at)
+    token, keyboard = wait_cancel_button()
+    await state.update_data(
+        brief_type=brief_type, brief_entered_at=entered_at, wait_cancel_token=token
+    )
     await state.set_state(BriefCommandState.waiting_for_query)
     label = _BRIEF_TYPE_LABELS[brief_type]
     if menu_message_id is not None:
@@ -84,7 +88,9 @@ async def start_brief_flow(
         message,
         f"📝 **Справка по {label}**\n\n"
         "Отправь текстом или голосом название или запрос, чтобы найти страницу.\n"
+        f"Жду до {wait_deadline(entered_at)} по твоему времени.\n"
         "Отправь `-`, чтобы отменить.",
+        reply_markup=keyboard,
     )
 
 

@@ -215,31 +215,13 @@ def promote_next_week_focus(content: str) -> str:
     if focus is None:
         return content
 
-    sections = (
-        (
-            re.compile(
-                r"(?ms)^## ONE Big Thing\s*\n\n"
-                r"> \*\*If I accomplish nothing else, I will:\*\*\s*\n"
-                r"> .+?(?=\n\n<!--|\n\n---|\Z)"
-            ),
-            "## ONE Big Thing\n\n"
-            "> **If I accomplish nothing else, I will:**\n"
-            f"> {focus}",
-        ),
-        (
-            re.compile(
-                r"(?ms)^## Главное\s*\n\n"
-                r"> \*\*Если я выполню только одно, то:\*\*\s*\n"
-                r"> .+?(?=\n\n<!--|\n\n---|\Z)"
-            ),
-            f"## Главное\n\n> **Если я выполню только одно, то:**\n> {focus}",
-        ),
+    pattern = re.compile(
+        r"(?m)^(## (?:ONE Big Thing|Главное)[ \t]*\n(?:[ \t]*\n)*"
+        r"> \*\*(?:If I accomplish nothing else, I will:|"
+        r"Если я выполню только одно, то:)\*\*[ \t]*\n)"
+        r"(?:>[^\n]*(?:\n|$))+"
     )
-    for pattern, replacement in sections:
-        updated, count = pattern.subn(replacement, content, count=1)
-        if count:
-            return updated
-    return content
+    return pattern.sub(lambda match: match.group(1) + f"> {focus}\n", content, count=1)
 
 
 def weekly_goals_rollover_due(host: CliProcessor, target_day: date) -> bool:

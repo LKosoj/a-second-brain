@@ -473,7 +473,7 @@ async def test_reminder_text_handler_saves_and_replies_with_confirmation(
         await dp.feed_update(bot, Update(update_id=1, message=message))
 
     expected_reply = (
-        f"⏰ Напомню {expected.due_at:%d.%m} в {expected.due_at:%H:%M}: "
+        f"⏰ Напомню {expected.due_at:%d.%m.%Y} в {expected.due_at:%H:%M}: "
         f"{expected.text}"
     )
     assert replies == [expected_reply]

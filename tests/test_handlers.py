@@ -538,7 +538,7 @@ def test_handle_text_capture_offloads_daily_write_to_thread(
             status_updates.append(text)
             return FakeStatusMessage()
         answers.append(text)
-        return SimpleNamespace(text=text)
+        return SimpleNamespace(text=text, message_id=102)
 
     async def fake_edit_text(_message, text: str, **kwargs):  # noqa: ANN001, ARG001
         status_updates.append(text)
@@ -554,6 +554,9 @@ def test_handle_text_capture_offloads_daily_write_to_thread(
 
         def append_to_daily(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
             return None
+
+        def last_undoable_entry(self, day, *, source_ref):
+            return SimpleNamespace(digest="abc")
 
     class FakeLinkSummaryService:
         def __init__(self, *args, **kwargs) -> None:  # noqa: ANN002, ANN003
@@ -632,8 +635,10 @@ def test_handle_text_capture_offloads_daily_write_to_thread(
 
     asyncio.run(text_handler.handle_text(FakeMessage()))
 
-    assert calls == ["classify_text_intent", "enrich_text", "append_to_daily"]
-    assert answers == ["✓ Сохранено"]
+    assert calls == [
+        "classify_text_intent", "enrich_text", "append_to_daily", "last_undoable_entry"
+    ]
+    assert answers == [f"✓ Сохранено в {text_handler.to_owner(FakeMessage.date):%H:%M}"]
     assert any("Сохраняю заметку…" in item for item in status_updates)
     assert all(
         "Ветка:" not in item and "capture" not in item for item in status_updates
@@ -3194,6 +3199,12 @@ def test_handle_text_reports_a_failed_session_store_setup(
         @classmethod
         def from_settings(cls, *args, **kwargs):  # noqa: ANN002, ANN003
             return cls()
+
+        def classify_text_intent(self, text):
+            return {"intent": text_handler.TEXT_INTENT_QUESTION}
+
+        def answer_question(self, text, user_id):
+            return {"report": "Ответ"}
 
     class FakeMessage:
         text = "Сохрани это как заметку"
