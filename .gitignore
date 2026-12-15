@@ -73,3 +73,6 @@ docs/plans/
 .DS_Store
 Thumbs.db
 .cli-proxy/runtime/
+.specstory/
+reference/
+ref/
