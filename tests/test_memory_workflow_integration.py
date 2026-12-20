@@ -56,7 +56,7 @@ def test_empty_daily_still_learns_before_refresh(tmp_path: Path, monkeypatch) ->
     _setup_daily_processing_vault(vault_path, day)
     processor = CliProcessor(vault_path, owner_telegram_id=7)
     events: list[str] = []
-    monkeypatch.setattr(processor, "_daily_has_processable_entries", lambda _: False)
+    monkeypatch.setattr(processor, "_pending_daily_snapshot", lambda _: "")
     monkeypatch.setattr(processor, "_log_graph_age_warning", lambda: None)
     monkeypatch.setattr(processor, "_rebuild_graph", lambda: None)
     monkeypatch.setattr(

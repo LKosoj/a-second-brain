@@ -78,6 +78,7 @@ from d_brain.services.compiled_page import WIKILINK_RE
 from d_brain.services.json_normalizer import extract_first_json_dict
 from d_brain.services.link_summary import LinkSummaryService
 from d_brain.services.ops_log import append_ops_log
+from d_brain.services.vault_find import _NormalizedNames
 from d_brain.services.web_archive import WebArchiveService
 from d_brain.services.web_content import (
     WebContentConfig,
@@ -594,6 +595,7 @@ def _seed_missing_pages(
     fabricates a page out of nothing.
     """
     queued_topics = 0
+    names = _NormalizedNames(service.vault_path)
     errors: list[str] = []
     for topic in topics:
         domain = topic["domain"]
@@ -610,6 +612,9 @@ def _seed_missing_pages(
         topic_queued = False
         for result in results:
             source_path = str(result.get("file") or "").strip()
+            if source_path.startswith("qmd://"):
+                parts = service.qmd.split_uri(source_path)
+                source_path = (names.lookup(*parts) if parts else None) or ""
             if not source_path:
                 continue
             hint = compiled_page.clip(

@@ -52,12 +52,11 @@ def test_reflect_failure_keeps_executed_results(tmp_path, monkeypatch):
     day = date(2026, 12, 12)
     daily = processor.vault_path / "daily" / f"{day}.md"
     daily.parent.mkdir(parents=True)
-    daily.write_text("entry")
+    daily.write_text("## 10:00 [text]\nentry")
     monkeypatch.setattr(processor, "_ensure_daily_file", lambda day: daily)
     monkeypatch.setattr(processor, "_ensure_handoff_file", lambda: None)
     monkeypatch.setattr(processor, "_compact_handoff_file", lambda: None)
     monkeypatch.setattr(processor, "_log_graph_age_warning", lambda: None)
-    monkeypatch.setattr(processor, "_daily_has_processable_entries", lambda path: True)
     workflow = processor._daily_workflow
     monkeypatch.setattr(workflow, "_capture", lambda *a, **k: ({}, 1))
     payload = {

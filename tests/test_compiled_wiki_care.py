@@ -716,6 +716,24 @@ def test_seed_missing_pages_skips_topic_with_no_sources(
     assert "Found Topic" in enqueue_calls[0]["source_excerpt"]
 
 
+def test_seed_missing_pages_resolves_qmd_filenames(
+    tmp_path: Path, write_vault_manifest, monkeypatch
+) -> None:
+    vault = tmp_path / "vault"
+    service = _wiki_service(vault, write_vault_manifest)
+    source = "imports/plaud/notes/2026/12/demo-f_123.md"
+    (vault / source).parent.mkdir(parents=True, exist_ok=True)
+    (vault / source).write_text("Example")
+    results = [
+        {"file": "qmd://plaud/2026/12/demo-f-123.md?index=dbrain"},
+        {"file": "qmd://plaud/2026/12/missing.md"},
+    ]
+    monkeypatch.setattr(service.qmd, "query", lambda *a, **kw: {"results": results})
+    topics = [{"domain": "topics", "title": "Demo"}]
+    compiled_wiki_care._seed_missing_pages(service, topics)
+    assert [event["source_path"] for event in service._load_queue()] == [source]
+
+
 def test_seed_missing_pages_records_qmd_query_errors(
     tmp_path: Path, write_vault_manifest, monkeypatch
 ) -> None:

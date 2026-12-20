@@ -507,10 +507,11 @@ def _today_reminder_lines(vault_path: Path | str) -> list[str]:
 def _daily_counts(vault_path: Path | str, today: str) -> tuple[int, int]:
     daily_path = Path(vault_path) / "daily" / f"{today}.md"
     try:
-        entries = parse_daily_entry_statuses(daily_path.read_text(encoding="utf-8"))
+        entries = parse_daily_entry_statuses(
+            daily_path.read_text(encoding="utf-8"), exclude_service=True
+        )
     except FileNotFoundError:
         entries = []
-    entries = [entry for entry in entries if entry.entry_type != "d-brain"]
     processed = sum(
         ENTRY_STATUS_ALREADY_PROCESSED in entry.statuses for entry in entries
     )
@@ -658,9 +659,9 @@ def attention_dates(vault_path: Path, today: str) -> dict[str, list[tuple[str, i
         except ValueError:
             continue
         counts = {"voice": 0, "daily": 0}
-        for entry in parse_daily_entry_statuses(path.read_text(encoding="utf-8")):
-            if entry.entry_type == "d-brain":
-                continue
+        for entry in parse_daily_entry_statuses(
+            path.read_text(encoding="utf-8"), exclude_service=True
+        ):
             if "voice_unrecognized" in entry.statuses:
                 counts["voice"] += 1
             elif day < today and ENTRY_STATUS_ALREADY_PROCESSED not in entry.statuses:

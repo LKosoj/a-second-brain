@@ -465,10 +465,11 @@ def render_dated_bullets(
 
 
 def existing_claims_catalog(existing_text: str) -> str:
-    """Existing "Sources That Shaped This Page" rows as JSON."""
-    rows = sources_shaped_rows(existing_text)
-    catalog = [{"source": source, "text": what} for _, source, what in rows]
-    return json.dumps(catalog, ensure_ascii=False, indent=2)
+    """Send each source path once, preserving all claims for that source."""
+    catalog: dict[str, list[str]] = {}
+    for _, source, what in sources_shaped_rows(existing_text):
+        catalog.setdefault(source, []).append(what)
+    return json.dumps(catalog, ensure_ascii=False)
 
 
 def claim_history_rows(text: str) -> list[tuple[str, str, str, str]]:

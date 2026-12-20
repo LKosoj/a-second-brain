@@ -125,11 +125,13 @@ class ContextPackBuilder:
                 None if daily_snapshot is not None else 30,
                 content_override=daily_snapshot,
             ),
-            self._file_section(
-                "yesterday_daily",
-                f"daily/{(target_day - timedelta(days=1)).isoformat()}.md",
-                22,
-            ),
+            *([] if daily_snapshot is not None else [
+                self._file_section(
+                    "yesterday_daily",
+                    f"daily/{(target_day - timedelta(days=1)).isoformat()}.md",
+                    22,
+                )
+            ]),
             self._file_section("business_index", "business/_index.md", 21),
             self._file_section("projects_index", "projects/_index.md", 20),
             self._file_section("family_index", "family/_index.md", 20),

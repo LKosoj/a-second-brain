@@ -59,14 +59,10 @@ class ReflectionDigestService:
             for item in payload.get("crm_updated", [])
             if isinstance(item, dict)
         ]
-        process_goals = payload.get("process_goals")
-        observations = payload.get("observations")
         return {
             "tasks_created": tasks,
             "thoughts_saved": thoughts,
             "crm_updated": crm,
-            "process_goals": process_goals if isinstance(process_goals, dict) else {},
-            "observations": observations if isinstance(observations, list) else [],
         }
 
     def _build_prompt(
@@ -94,6 +90,8 @@ class ReflectionDigestService:
             "noteworthy beyond raw counts.\n"
             "- Include only the most genuinely noteworthy takeaways (at most 3) "
             "from the provided artifacts.\n"
+            "- Omit task lists, individual Todoist tasks, workload and overdue "
+            "reminders. Verified task events are rendered separately.\n"
             "- Prefer decisions, real risks, meaningful insights, "
             "and next-step-worthy findings.\n"
             "- Report today's new entries and meaningful maintenance outcomes. "

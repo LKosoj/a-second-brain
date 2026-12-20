@@ -99,7 +99,8 @@ class DailyWorkflow:
                 logger.warning("No daily file for %s", target_day)
                 return self._empty_result(mode)
 
-            if not self._host._daily_has_processable_entries(daily_file):
+            snapshot = self._host._pending_daily_snapshot(daily_file)
+            if not snapshot:
                 logger.info(
                     "Daily file for %s has no processable entries; skipping",
                     target_day,
@@ -110,7 +111,6 @@ class DailyWorkflow:
                     self._host._refresh_qmd_index()
                 return self._empty_result(mode)
 
-            snapshot = daily_file.read_text(encoding="utf-8")
             capture_data, processed_entries = self._capture(
                 target_day, mode=mode, snapshot=snapshot
             )

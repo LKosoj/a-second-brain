@@ -34,25 +34,24 @@ Do not edit `daily/{DATE}.md` directly from this prompt.
 
 Build one concise Telegram markdown report. Include:
 
-- ONE Big Thing (from capture.json)
+- ONE Big Thing only if it changed today
 - Thoughts saved (from execute.json)
 - Directions present in saved thoughts, using their exact `directions` values;
   distinguish learning, blog and business activity from the work direction.
   Do not report an entity-card update unless the result proves it was written.
 - Tasks created (with IDs)
-- Process goals status
-- Workload by day
-- Top 3 priorities
-- Observations (if any)
+- Today's confirmed task changes and deadline events from `task_events` only.
+  Exclude unchanged tasks, old overdue items, workload and standing priorities
+  from all report sections, including observations. Do not copy open tasks
+  from handoff. Preserve delivery warnings for pending or unconfirmed tasks.
+- New observations (if any)
 
 Recommended section order:
 1. headline for the day
-2. top priorities
-3. tasks created
-4. thoughts saved
-5. business/project updates
-6. process goals and workload
-7. observations or next-step warnings
+2. tasks created and task events
+3. thoughts saved
+4. business/project updates
+5. observations or next-step warnings
 
 ### 2. Evolve MEMORY.md
 

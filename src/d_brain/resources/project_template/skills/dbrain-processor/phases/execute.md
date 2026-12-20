@@ -127,6 +127,15 @@ For all created/updated files:
 mcp-cli call todoist find-tasks-by-date '{"startDate": "today", "daysCount": 7}'
 ```
 
+Use the supplied processing date, including during catch-up. Check completions
+for that date with `mcp-cli call todoist find-completed-tasks`. Record only
+verified changes in `task_events`, one per task, with `content`, `kind` and
+`date` (YYYY-MM-DD in the owner's timezone):
+- `created`, `updated` or `completed` require a confirmed event on the processing
+  date. Prefer completion over an edit. Omit tasks already in `tasks_created`.
+- Otherwise use `due` for an open task due on the processing date or the day
+  before. Use the actual due date in `date`. Skip older overdue tasks.
+Do not repeat unchanged tasks, workload or overdue counts in `observations`.
 If a command still fails after retries, keep the exact error text in `observations`.
 
 ## Output Format
@@ -141,6 +150,7 @@ Print ONLY valid JSON:
 ```json
 {
   "tasks_created": [],
+  "task_events": [],
   "thoughts_saved": [
     {"path": "thoughts/ideas/2026-02-19-layered-memory.md", "title": "AI agents need layered memory", "category": "ideas"}
   ],

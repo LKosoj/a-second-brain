@@ -486,7 +486,10 @@ def test_log_periodic_summary_pins_entry_to_cycle_day_across_midnight(
     content = cycle_daily.read_text(encoding="utf-8")
     assert "Weekly Digest" in content
     # HH:MM in the entry still reflects the actual wall-clock time.
-    assert "## 00:12" in content
+    assert "## 00:12 [d-brain]" in content
+    assert not processor._daily_has_processable_entries(cycle_daily)
+    processor._write_reflect_daily_block(cycle_day, {})
+    assert "Weekly Digest" in cycle_daily.read_text(encoding="utf-8")
 
 
 def test_log_periodic_summary_without_day_keeps_old_behavior(

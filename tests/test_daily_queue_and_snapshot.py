@@ -330,3 +330,29 @@ def test_execute_empty_result_does_not_mark_idea(tmp_path, monkeypatch, response
     with pytest.raises(ValueError):
         processor._daily_workflow._execute(day, capture, snapshot)
     assert "already_processed" not in daily.read_text()
+
+
+def test_daily_phases_only_receive_pending_owner_entries(tmp_path):
+    processor = CliProcessor(tmp_path / "vault")
+    _write_vault_manifest(processor.vault_path)
+    day = date(2026, 12, 12)
+    daily = processor._ensure_daily_file(day)
+    daily.with_name("2026-12-11.md").write_text("## 09:00 [text]\nYesterday-only\n")
+    old = (
+        "## 10:00 [plaud]\n<!-- d-brain:entry-status: already_processed -->\n"
+        "Old-recording\n"
+        "## 11:00 [text]\nНедельный дайджест: [[summaries/old-week]]\n"
+        "## 12:00 [d-brain]\nOld-report\n"
+    )
+    daily.write_text(old)
+    assert not processor._daily_has_processable_entries(daily)
+    new = "## 10:00 [plaud]\nNew-recording\n"
+    daily.write_text(old + new)
+    assert processor._pending_daily_snapshot(daily) == new
+    for consumer in ("capture", "execute", "preview", "reflect"):
+        context = processor._build_injected_context(consumer=consumer, target_day=day)
+        assert "New-recording" in context
+        for stale in ("Yesterday-only", "Old-recording", "old-week", "Old-report"):
+            assert stale not in context
+    context = processor._build_injected_context(consumer="question", target_day=day)
+    assert "Yesterday-only" in context and "Old-recording" in context

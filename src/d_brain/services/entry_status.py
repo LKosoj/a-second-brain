@@ -39,6 +39,30 @@ class DailyEntryStatus:
     statuses: tuple[str, ...]
 
 
+def is_service_entry(entry_type: str, body: str) -> bool:
+    """Recognize runtime entries, including reports stored as text in old diaries."""
+    if entry_type in {"d-brain", "scheduled", "execute", "system"}:
+        return True
+    return entry_type == "text" and body.lstrip().startswith((
+        "Session summary:",
+        "<!-- d-brain:reflect:start -->",
+        "Недельный дайджест: [[summaries/",
+        "Weekly Digest: [[summaries/",
+        "Месячный обзор: [[summaries/",
+        "Monthly Review: [[summaries/",
+        "Годовой обзор: [[summaries/",
+        "Yearly Review: [[summaries/",
+        "Weekly Goals Rollover: [[goals/",
+        "Переключение недельного фокуса: [[goals/",
+        "Weekly system reflection: [[thoughts/reflections/",
+        "Системная рефлексия: [[thoughts/reflections/",
+        "Weekly system reflection: no new system signals.",
+        "Weekly system reflection: unresolved observations were kept",
+        "Системная рефлексия: новых системных сигналов нет.",
+        "Системная рефлексия: нерешённые наблюдения оставлены на следующий проход.",
+    ))
+
+
 def normalize_entry_type(value: str) -> str:
     """Normalize one entry type marker for matching."""
 
@@ -105,17 +129,22 @@ def entry_spans(content: str) -> list[tuple[re.Match[str], int]]:
     return list(zip(matches, ends[: len(matches)], strict=True))
 
 
-def parse_daily_entry_statuses(content: str) -> list[DailyEntryStatus]:
+def parse_daily_entry_statuses(
+    content: str, *, exclude_service: bool = False
+) -> list[DailyEntryStatus]:
     """Parse raw daily markdown and return statuses for each entry in order."""
 
     content = _normalize_newlines(content)
     parsed: list[DailyEntryStatus] = []
     for match, block_end in entry_spans(content):
-        block = content[match.start() : block_end]
+        entry_type = normalize_entry_type(match.group("type"))
+        block = content[match.end() : block_end]
+        if exclude_service and is_service_entry(entry_type, block):
+            continue
         parsed.append(
             DailyEntryStatus(
                 time=match.group("time"),
-                entry_type=normalize_entry_type(match.group("type")),
+                entry_type=entry_type,
                 statuses=tuple(extract_entry_statuses(block)),
             )
         )

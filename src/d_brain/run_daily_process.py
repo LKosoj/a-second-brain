@@ -287,6 +287,24 @@ def build_scheduled_digest(
     if task_titles:
         lines.append("**Новые задачи**")
         lines.extend(_render_list_preview(task_titles))
+    task_events = []
+    for event in _dict_list(execute_payload, "task_events"):
+        content = str(event.get("content") or "").strip()
+        kind = str(event.get("kind") or "")
+        event_date = event.get("date")
+        label = None
+        if event_date == day.isoformat():
+            label = {
+                "created": "Создана", "updated": "Изменена",
+                "completed": "Выполнена", "due": "Срок сегодня",
+            }.get(kind)
+        elif kind == "due" and event_date == (day - timedelta(days=1)).isoformat():
+            label = "Срок истёк вчера"
+        if label and content and content not in task_titles:
+            task_events.append(f"{label} — {content}")
+    if task_events:
+        lines.append("**Изменения по задачам**")
+        lines.extend(_render_list_preview(task_events))
     if takeaways_error:
         lines.append(f"⚠️ выводы не сформированы: {takeaways_error}")
     for cycle in periodic_cycles:
@@ -354,6 +372,7 @@ def build_scheduled_digest(
         not daily_error
         and not previous
         and not tasks_created
+        and not task_events
         and not tasks_pending
         and not retry_pending
         and not retry_created
@@ -442,7 +461,13 @@ def _build_digest_takeaways(
         daily_result = result
     if "error" in daily_result:
         return []
-    execute_payload = _load_execute_payload(settings.vault_path)
+    execute_payload = daily_result.get("execute_data")
+    if not isinstance(execute_payload, dict):
+        execute_payload = (
+            {}
+            if daily_result.get("empty_daily")
+            else _load_execute_payload(settings.vault_path)
+        )
     periodic_cycles = result.get("periodic_cycles")
     if not isinstance(periodic_cycles, list):
         periodic_cycles = []
@@ -463,6 +488,11 @@ def _build_digest_takeaways(
     report_markdown = str(result.get("report", "")).strip() or str(
         daily_result.get("report", "")
     ).strip()
+    previous = result.get("previous_daily")
+    if isinstance(previous, dict) and previous.get("report"):
+        report_markdown = report_markdown.removeprefix(
+            str(previous["report"]).strip()
+        ).strip()
     # Compiled changes are dated by processing time, including archived sources.
     for cycle in periodic_cycles:
         if cycle.get("name") != "maintenance.compiled-digest":

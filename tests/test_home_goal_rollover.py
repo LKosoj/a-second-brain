@@ -73,3 +73,23 @@ def test_home_distinguishes_unreadable_goal_from_missing(tmp_path: Path) -> None
     text = dashboard.build_home_text(tmp_path, 1)
     assert "сведения недоступны" in text
     assert "не задана" not in text
+
+
+def test_dashboard_ignores_only_service_entries(tmp_path: Path) -> None:
+    daily = tmp_path / "daily"
+    daily.mkdir()
+    (daily / "2026-04-04.md").write_text(
+        "## 08:00 [text]\nSession summary: проверка проекта\n"
+        "## 08:01 [text]\n<!-- d-brain:reflect:start -->\nотчёт\n"
+        "## 08:02 [text]\nНедельный дайджест: [[summaries/2026-W14-summary.md]]\n"
+        "## 08:03 [system]\nотчёт\n"
+        "## 08:04 [d-brain]\nобзор\n"
+        "## 08:05 [text]\nНедельный дайджест: обсудить итоги\n"
+        "## 08:06 [forward from: Alex]\nSession summary: проект\n"
+        "## 08:07 [plaud]\nзапись встречи\n",
+        encoding="utf-8",
+    )
+    assert dashboard._daily_counts(tmp_path, "2026-04-04") == (3, 0)
+    assert dashboard.attention_dates(tmp_path, "2026-04-05")["daily"] == [
+        ("2026-04-04", 3)
+    ]

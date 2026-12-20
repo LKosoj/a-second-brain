@@ -8888,6 +8888,35 @@ def test_compiled_briefings_verify_does_not_duplicate_large_claim_ledger(
     assert old_claim in page
 
 
+def test_verify_groups_many_claims_from_each_source_without_losing_evidence(
+    tmp_path: Path,
+) -> None:
+    service = _compiled_service(tmp_path / "vault")
+    sources = [f"imports/{'demo-' * 15}{i}.md" for i in range(180)]
+    evidence = {
+        source: [f"Claim {i}:" + " evidence" * 14 for i in range(16)]
+        for source in sources
+    }
+    page = _full_compiled_page_text(
+        shaped_rows=[
+            ("2026-07-01", source, claim)
+            for source, claims in evidence.items() for claim in claims
+        ],
+        recent_changes_rows=[("2026-07-01", "Project update. " * 22000, "")],
+    )
+    catalog = service._existing_claims_catalog(page)
+    prompt = service._build_verify_prompt(
+        claims=[{"text": "New fact.", "kind": "fact"}],
+        source_rel_path="daily/2026-08-05.md",
+        source_excerpt="New fact.",
+        candidate_markdown=page,
+        existing_claims=catalog,
+    )
+
+    assert len(prompt) < 1048576
+    assert json.loads(catalog) == evidence
+
+
 def test_compiled_briefings_verify_majority_reject_writes_flagged_page(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

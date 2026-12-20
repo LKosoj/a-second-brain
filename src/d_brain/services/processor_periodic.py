@@ -136,7 +136,7 @@ def log_periodic_summary(
     ).append_to_daily(
         "\n".join(lines),
         timestamp,
-        "[text]",
+        "[d-brain]",
         refresh_qmd=refresh_qmd,
     )
 
@@ -675,7 +675,7 @@ def log_weekly_system_reflection(
     ).append_to_daily(
         body,
         timestamp,
-        "[text]",
+        "[d-brain]",
         refresh_qmd=refresh_qmd,
     )
 

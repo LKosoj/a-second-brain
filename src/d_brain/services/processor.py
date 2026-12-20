@@ -81,6 +81,7 @@ from d_brain.services.entry_status import (
     entry_spans,
     extract_entry_statuses,
     format_entry_status_comments,
+    is_service_entry,
     normalize_entry_type,
     parse_daily_entry_statuses,
 )
@@ -1571,13 +1572,21 @@ class CliProcessor:
 
     def _daily_has_processable_entries(self, daily_file: Path) -> bool:
         """Check whether the daily file contains an unprocessed owner entry."""
+        return bool(self._pending_daily_snapshot(daily_file))
+
+    @staticmethod
+    def _pending_daily_snapshot(daily_file: Path) -> str:
         if not daily_file.exists():
-            return False
+            return ""
         content = daily_file.read_text(encoding="utf-8")
-        return any(
-            entry.entry_type != "d-brain"
-            and ENTRY_STATUS_ALREADY_PROCESSED not in entry.statuses
-            for entry in parse_daily_entry_statuses(content)
+        return "".join(
+            content[match.start():end]
+            for match, end in entry_spans(content)
+            if not is_service_entry(
+                normalize_entry_type(match.group("type")), content[match.end():end]
+            )
+            and ENTRY_STATUS_ALREADY_PROCESSED
+            not in extract_entry_statuses(content[match.end():end])
         )
 
     def _get_yearly_goals_name(self) -> str:
@@ -1588,6 +1597,12 @@ class CliProcessor:
         self, *, consumer: str, target_day: date, daily_snapshot: str | None = None
     ) -> str:
         """Build and touch the single eager context pack for one vault prompt."""
+        if daily_snapshot is None and consumer in {
+            "capture", "preview", "execute", "reflect"
+        }:
+            daily_snapshot = self._pending_daily_snapshot(
+                self._get_daily_file(target_day)
+            )
         pack = ContextPackBuilder(self.vault_path).build(
             target_day, daily_snapshot=daily_snapshot
         )
