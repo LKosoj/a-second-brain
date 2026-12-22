@@ -105,7 +105,7 @@ class BaseSchemaValidator:
 
     def __init__(self, unpacked_dir, original_file, verbose=False):
         self.unpacked_dir = Path(unpacked_dir).resolve()
-        self.original_file = Path(original_file)
+        self.original_file = Path(original_file) if original_file else None
         self.verbose = verbose
 
         # Set schemas directory
@@ -328,9 +328,9 @@ class BaseSchemaValidator:
                         ("http", "mailto:")
                     ):  # Skip external URLs
                         # Resolve the target path relative to the .rels file location
-                        if rels_file.name == ".rels":
+                        if rels_file.name == ".rels" or target.startswith("/"):
                             # Root .rels file - targets are relative to unpacked_dir
-                            target_path = self.unpacked_dir / target
+                            target_path = self.unpacked_dir / target.lstrip("/")
                         else:
                             # Other .rels files - targets are relative to their parent's parent
                             # e.g., word/_rels/document.xml.rels -> targets relative to word/
@@ -663,7 +663,7 @@ class BaseSchemaValidator:
             return True, set()  # Valid, no errors
 
         # Get errors from original file for this specific file
-        original_errors = self._get_original_file_errors(xml_file)
+        original_errors = self._get_original_file_errors(xml_file) if self.original_file else set()
 
         # Compare with original (both are guaranteed to be sets here)
         assert current_errors is not None
@@ -740,6 +740,14 @@ class BaseSchemaValidator:
 
     def _get_schema_path(self, xml_file):
         """Determine the appropriate schema path for an XML file."""
+        # Core metadata imports remote Dublin Core schemas absent from the bundle.
+        if xml_file.name == "core.xml" and self.original_file is None:
+            return None
+        if xml_file.parent.name in {
+            "slides", "slideLayouts", "slideMasters", "notesSlides", "notesMasters"
+        }:
+            return self.schemas_dir / self.SCHEMA_MAPPINGS["ppt"]
+
         # Check exact filename match
         if xml_file.name in self.SCHEMA_MAPPINGS:
             return self.schemas_dir / self.SCHEMA_MAPPINGS[xml_file.name]
