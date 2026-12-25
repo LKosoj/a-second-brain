@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -33,6 +34,8 @@ import {
 } from "./qmd_remote_embeddings.mjs";
 
 const BATCH_SIZE = 16;
+// Memory decay and touch rewrite only these fields; the note text is the same.
+const MEMORY_FIELD_RE = /^(last_accessed|relevance|tier|access_count):/;
 
 function parseArgs(argv) {
   return {
@@ -42,6 +45,18 @@ function parseArgs(argv) {
 
 function log(message) {
   process.stdout.write(`${message}\n`);
+}
+
+function contentKey(body, title) {
+  const match = body.match(/^---\r?\n([\s\S]*?)\r?\n---(?=\r?\n|$)/);
+  let text = body;
+  if (match) {
+    const fields = match[1]
+      .split(/\r?\n/)
+      .filter((line) => line.trim() && !MEMORY_FIELD_RE.test(line));
+    text = `${fields.join("\n")}\n---${body.slice(match[0].length)}`;
+  }
+  return createHash("sha256").update(`${title}\n${text}`).digest("hex");
 }
 
 async function embedTexts(llm, texts) {
@@ -140,9 +155,79 @@ async function main() {
     db.prepare("DELETE FROM vectors_vec WHERE hash_seq GLOB ?").run(`${hash}_*`);
   }
 
+  // qmd drops the old text on update but keeps its vectors until cleanup, so
+  // remember which hash holds the vectors for each text without memory fields.
+  db.exec(
+    "CREATE TABLE IF NOT EXISTS d_brain_embed_reuse (content_key TEXT PRIMARY KEY, hash TEXT NOT NULL)",
+  );
+  const reusableHashes = new Map(
+    db
+      .prepare("SELECT content_key, hash FROM d_brain_embed_reuse")
+      .all()
+      .map((row) => [row.content_key, row.hash]),
+  );
+  const rememberStmt = db.prepare(
+    "INSERT OR REPLACE INTO d_brain_embed_reuse (content_key, hash) VALUES (?, ?)",
+  );
+  const reusableSeqsStmt = db.prepare(
+    "SELECT seq FROM content_vectors WHERE hash = ? AND model = ? AND embed_fingerprint = ? ORDER BY seq",
+  );
+
+  function rememberVectors(key, hash) {
+    if (reusableHashes.get(key) !== hash) {
+      rememberStmt.run(key, hash);
+      reusableHashes.set(key, hash);
+    }
+  }
+
+  function reuseVectors(key, hash, chunks) {
+    const sourceHash = reusableHashes.get(key);
+    if (!sourceHash || sourceHash === hash) {
+      return false;
+    }
+    const seqs = reusableSeqsStmt.all(sourceHash, model, fingerprint);
+    if (
+      seqs.length !== chunks.length ||
+      seqs.some((row, index) => Number(row.seq) !== index)
+    ) {
+      return false;
+    }
+    const vectorStmt = db.prepare(
+      "SELECT embedding FROM vectors_vec WHERE hash_seq = ?",
+    );
+    const vectors = chunks.map(
+      (_, seq) => vectorStmt.get(`${sourceHash}_${seq}`)?.embedding,
+    );
+    if (vectors.some((vector) => !vector)) {
+      return false;
+    }
+    db.exec("BEGIN");
+    try {
+      chunks.forEach((chunk, seq) => {
+        insertEmbedding(
+          db,
+          hash,
+          seq,
+          chunk.pos,
+          vectors[seq],
+          model,
+          new Date().toISOString(),
+          chunks.length,
+          fingerprint,
+        );
+      });
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    return true;
+  }
+
   let totalDocsProcessed = 0;
   let totalDocsCompleted = 0;
   let totalChunksEmbedded = 0;
+  let totalChunksReused = 0;
   let totalChunksSkipped = 0;
   let unresolvedChunks = 0;
   let firstDimension = null;
@@ -165,6 +250,7 @@ async function main() {
       let passDocsProcessed = 0;
       let passDocsCompleted = 0;
       let passChunksEmbedded = 0;
+      let passChunksReused = 0;
       let passChunksSkipped = 0;
       let passRemainingChunks = 0;
 
@@ -198,11 +284,23 @@ async function main() {
           existingSeqs = [];
         }
 
+        const key = contentKey(body, title);
+        if (
+          existingSeqs.length < chunks.length &&
+          reuseVectors(key, doc.hash, chunks)
+        ) {
+          rememberVectors(key, doc.hash);
+          passDocsCompleted += 1;
+          passChunksReused += chunks.length;
+          continue;
+        }
+
         const missing = chunks
           .map((chunk, seq) => ({ chunk, seq }))
           .filter(({ seq }) => !existingSeqs.includes(seq));
 
         if (missing.length === 0) {
+          rememberVectors(key, doc.hash);
           passDocsCompleted += 1;
           passChunksSkipped += chunks.length;
           if (passDocsProcessed % 10 === 0 || passDocsProcessed === docs.length) {
@@ -258,6 +356,7 @@ async function main() {
           .map((_, seq) => seq)
           .filter((seq) => !remainingSeqs.includes(seq));
         if (remaining.length === 0) {
+          rememberVectors(key, doc.hash);
           passDocsCompleted += 1;
         } else {
           passRemainingChunks += remaining.length;
@@ -277,11 +376,12 @@ async function main() {
       totalDocsProcessed += passDocsProcessed;
       totalDocsCompleted = Math.max(totalDocsCompleted, passDocsCompleted);
       totalChunksEmbedded += passChunksEmbedded;
+      totalChunksReused += passChunksReused;
       totalChunksSkipped += passChunksSkipped;
       unresolvedChunks = passRemainingChunks;
 
       log(
-        `[qmd-embed] pass=${pass} done vector_rows=${afterRows} delta=${afterRows - beforeRows} remaining=${passRemainingChunks}`,
+        `[qmd-embed] pass=${pass} done vector_rows=${afterRows} delta=${afterRows - beforeRows} reused=${passChunksReused} remaining=${passRemainingChunks}`,
       );
 
       if (passRemainingChunks === 0) {
@@ -294,6 +394,9 @@ async function main() {
         break;
       }
     }
+    db.exec(
+      "DELETE FROM d_brain_embed_reuse WHERE hash NOT IN (SELECT hash FROM content_vectors)",
+    );
   } finally {
     await disposeDefaultLlamaCpp();
     store.close();
@@ -301,7 +404,7 @@ async function main() {
 
   const durationSeconds = ((Date.now() - startedAt) / 1000).toFixed(1);
   log(
-    `[qmd-embed] done docs=${totalDocsProcessed} completed=${totalDocsCompleted}/${docs.length} embedded=${totalChunksEmbedded} skipped=${totalChunksSkipped} unresolved=${unresolvedChunks} duration_s=${durationSeconds}`,
+    `[qmd-embed] done docs=${totalDocsProcessed} completed=${totalDocsCompleted}/${docs.length} embedded=${totalChunksEmbedded} reused=${totalChunksReused} skipped=${totalChunksSkipped} unresolved=${unresolvedChunks} duration_s=${durationSeconds}`,
   );
 
   if (unresolvedChunks > 0) {

@@ -124,6 +124,8 @@ def test_run_document_extract_parser_accepts_dash_prefixed_name(
     monkeypatch.setattr(
         run_document_extract, "extract_document_payload", fake_extract
     )
+    # A real limit would stay on the pytest process and starve later tests.
+    monkeypatch.setattr(run_document_extract.resource, "setrlimit", lambda *_: None)
     input_path = tmp_path / "report.pdf"
     monkeypatch.setattr(
         sys,

@@ -36,6 +36,9 @@ and semantic versioning.
 
 ### Fixed
 
+- `qmd_embed_full.mjs` reuses existing vectors when only memory fields
+  (`relevance`, `tier`, `last_accessed`, `access_count`) changed, so memory
+  decay no longer re-embeds thousands of notes during daily processing.
 - Deterministic sorting of notes by key in `services/vault_map.py`.
 - Preserved spaces inside `EXTRA_PATH` entries in `scripts/lib/run_with_env.sh`.
 - Made `test_install_sh_handles_restored_vault_without_env` pass when tests run
